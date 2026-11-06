@@ -5,6 +5,14 @@ import sys
 
 
 def main() -> int:
+    if sys.platform == "darwin":
+        import subprocess
+        script = 'POSIX path of (choose folder with prompt "AI DEV DIRECTOR - 작업할 폴더 선택")'
+        result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+        if result.returncode and "(-128)" not in result.stderr:
+            return 1
+        sys.stdout.write(json.dumps({"path": result.stdout.strip() if result.returncode == 0 else ""}))
+        return 0
     import tkinter
     from tkinter import filedialog
     initial = sys.argv[1] if len(sys.argv) > 1 else ""

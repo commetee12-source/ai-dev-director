@@ -93,9 +93,9 @@ class DashboardAlreadyRunning(RuntimeError):
 
 
 class DashboardServer(ThreadingHTTPServer):
-    """Single-instance server: no SO_REUSEADDR (Windows would otherwise allow a duplicate LISTEN),
-    SO_EXCLUSIVEADDRUSE where available, and a clear error when the port is taken."""
-    allow_reuse_address = False
+    """Single-instance server; POSIX reuse permits restart while old connections expire.
+    Windows uses exclusive binding because SO_REUSEADDR can allow duplicate listeners there."""
+    allow_reuse_address = not hasattr(socket, "SO_EXCLUSIVEADDRUSE")
     daemon_threads = True
 
     def server_bind(self):

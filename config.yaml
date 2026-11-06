@@ -76,6 +76,6 @@ autonomy:
 # Only git projects under allowed_roots may be targeted; the Director's own folder is never a target.
 solomon:
   allowed_roots:
-    - "D:/work"
+    - "/Users/kbs/book/local"
   denied:
-    - "D:/work/ai-dev-director"
+    - "/Users/kbs/book/local/director"
