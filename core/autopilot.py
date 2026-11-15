@@ -318,6 +318,7 @@ JUDGED_ENTRY_CODES = {"HIGH_RISK", "EXPLICIT_HUMAN_APPROVAL_REQUESTED"}
 def proxy_verdict(head, question: str, evidence: Dict[str, Any], cwd: Optional[str] = None) -> Tuple[bool, str, str]:
     """(approve, reason, source). HEAD decides as the user's proxy; if HEAD cannot be reached the user's
     written policy is applied deterministically (escalate only on money/credential indicators)."""
+    from core.project_roles import RolePaused
     fn = getattr(head, "proxy_decide", None)
     last = None
     if fn is not None:
@@ -328,6 +329,8 @@ def proxy_verdict(head, question: str, evidence: Dict[str, Any], cwd: Optional[s
                 if decision in ("APPROVE", "ESCALATE"):
                     return decision == "APPROVE", str(res.get("reason", ""))[:500], "HEAD"
                 last = f"unexpected decision {decision!r}"
+            except RolePaused:
+                raise
             except Exception as exc:
                 last = str(exc)[:200]
     hits = serious_terms_in(question + " " + str(evidence.get("scan_text", "")))
@@ -338,6 +341,7 @@ def proxy_verdict(head, question: str, evidence: Dict[str, Any], cwd: Optional[s
 
 def rescope(order: OrderSchema, project_path: str, head, attempts: int = 2) -> Tuple[OrderSchema, List[str]]:
     """Empty write scope with a nonzero write budget: HEAD names the minimal repo-relative paths it needs."""
+    from core.project_roles import RolePaused
     notes, errors = [], []
     for _ in range(attempts):
         try:
@@ -346,6 +350,8 @@ def rescope(order: OrderSchema, project_path: str, head, attempts: int = 2) -> T
                 "instruction": "Define allowed_paths ONLY: the minimal repo-relative files/subtrees (e.g. 'src/**', "
                                "'tests/test_x.py') this goal must write. No absolute paths, no '..', no .git/.agents.",
                 "previous_errors": errors})
+        except RolePaused:
+            raise
         except Exception as exc:
             errors.append(str(exc)[:200])
             continue

@@ -105,7 +105,12 @@ class CompanionHandler(d.DashboardHandler):
             self.rfile.read(unread)
         if path == '/ops/roles':
             from core.role_settings import current
-            return self._send_json({'roles': current(d.load_config()), 'csrf': self.server.bridge_token})
+            from core.project_roles import project_policy
+            session = d.ChatManager().get_session(d.active_session_id()) or {}
+            project = session.get('project_path')
+            policy = project_policy(project) if project else None
+            return self._send_json({'roles': current(d.load_config()), 'project': project,
+                                    'project_policy': policy, 'csrf': self.server.bridge_token})
         if path in STATIC_FILES:
             name = STATIC_FILES[path]
             body = (ROOT / 'console' / name).read_bytes()
@@ -156,6 +161,31 @@ class CompanionHandler(d.DashboardHandler):
         return secrets.compare_digest(self.headers.get('X-Solomon-Bridge', ''), self.server.bridge_token)
 
     def do_POST(self):
+        if self.path in ('/ops/project-roles', '/ops/mission/role-decision'):
+            if not d.is_request_origin_allowed(self.headers, self.server.server_address[1])[0] or not self.authorized():
+                return self._send_json({'error': 'local authenticated request required'}, 403)
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if not 0 < size <= 4096 or self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
+                    raise ValueError('JSON request required')
+                payload = json.loads(self.rfile.read(size))
+                if self.path.endswith('/role-decision'):
+                    mission = payload['mission_id']
+                    if not isinstance(mission, str) or not re.fullmatch(r'MSN-[0-9]{12}-[A-F0-9]{8}', mission):
+                        raise ValueError('Invalid mission id')
+                    result = d.decide_mission_role(mission, payload['action'], payload['request_id'])
+                    return self._send_json(result, {'error': 400, 'busy': 409}.get(result['status'], 200))
+                from core.project_roles import project_policy
+                session = d.ChatManager().get_session(d.active_session_id()) or {}
+                project = payload['project']
+                if (not isinstance(project, str) or not project or project != session.get('project_path')
+                        or not d.validate_project_path(project)[0]):
+                    raise ValueError('선택한 프로젝트가 바뀌었습니다. 다시 열어 주세요.')
+                policy = project_policy(project, save=True, policy=payload['policy'])
+                d.invalidate_status_cache()
+                return self._send_json({'project_policy': policy})
+            except (ValueError, TypeError, KeyError) as exc:
+                return self._send_json({'error': str(exc)}, 400)
         if self.path == '/ops/roles':
             if not d.is_request_origin_allowed(self.headers, self.server.server_address[1])[0] or not self.authorized():
                 return self._send_json({'error': 'local authenticated request required'}, 403)

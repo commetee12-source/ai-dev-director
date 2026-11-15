@@ -104,7 +104,7 @@ function paintMission(focus){
  for(let i=1;i<=Math.max(focus.max_steps||0,focus.steps.length);i++){const s=focus.steps.find(x=>x.index===i);const chip=el('span',String(i),'chip '+(s?(STEP_CLASS[s.state]||'run'):'todo'));chip.title=s?(i+'단계 · '+(s.state_ko||'진행 중')+' · '+s.goal):'남은 단계 예산';bar.append(chip);}
  m.append(bar,el('small',focus.passed_steps+'개 단계 통과 · '+focus.steps.length+'/'+focus.max_steps+'단계 사용 · 갱신 '+ago(focus.updated_at),'ai-sub'));
  const list=el('details');list.append(el('summary','단계별 결과'));
- for(const s of [...focus.steps].reverse()){const row=el('div','','ai-step '+(STEP_CLASS[s.state]||'run'));const t=s.tests?(' · 테스트 '+s.tests.passed+'/'+s.tests.total):'';row.append(el('strong',s.index+'단계 · '+(s.state_ko||s.state||'진행 중')+t+(s.review?' · 리뷰 '+s.review:'')+(s.repairs?' · 자동 수정 '+s.repairs+'회':'')+(s.builds_on_failed_attempt?' · 이전 시도 이어받음':'')),el('p',s.goal));if(s.note)row.append(el('small',s.note));list.append(row);}
+ for(const s of [...focus.steps].reverse()){const row=el('div','','ai-step '+(STEP_CLASS[s.state]||'run'));const t=s.tests?(' · 테스트 '+s.tests.passed+'/'+s.tests.total):'';row.append(el('strong',s.index+'단계 · '+(s.state_ko||s.state||'진행 중')+t+(s.review?' · 리뷰 '+s.review:'')+(s.repairs?' · 자동 수정 '+s.repairs+'회':'')+(s.builds_on_failed_attempt?' · 이전 시도 이어받음':'')),el('p',s.goal));if(s.review_roles?.same_ai)row.append(el('small','동일 AI 검수'));if(s.note)row.append(el('small',s.note));list.append(row);}
  m.append(list);
  if(focus.summary){const sm=el('details');sm.append(el('summary','HEAD 요약'),el('p',focus.summary));m.append(sm);}
  if(focus.blocked_reason){m.append(el('small','멈춘 이유: '+focus.blocked_reason,'ai-sub'));}

@@ -124,7 +124,7 @@ def do(goal: str, project: Optional[str], profile: Optional[str], no_apply: bool
     except Exception as exc:
         click.echo(f"8081 companion unavailable ({str(exc)[:120]}); running the mission in this process instead.")
     ctx = click.get_current_context()
-    ctx.invoke(mission, project=str(Path(target).resolve()), goal=goal, mission_id=None, max_steps=None, replan=None, profile=profile)
+    ctx.invoke(mission, project=str(Path(target).resolve()), goal=goal, mission_id=None, max_steps=None, replan=None, profile=profile, no_apply=no_apply)
 
 
 @cli.command()
@@ -134,13 +134,18 @@ def do(goal: str, project: Optional[str], profile: Optional[str], no_apply: bool
 @click.option("--max-steps", type=int, help="Milestone budget for a new mission (default: autonomy.max_steps)")
 @click.option("--replan", help="With --mission-id: send the blocked step back to HEAD planning, with this reason")
 @click.option("--profile", type=click.Choice(["quick", "standard", "deep"]), default=None, help="Budget profile for a new mission")
+@click.option("--no-apply", is_flag=True, help="Keep the result in the worktree")
+@click.option("--role-action", type=click.Choice(["approve", "reject", "retry"]), help="Resolve a paused AI role request")
+@click.option("--role-request-id", help="ID of the pending AI role request")
 def mission(project: str, goal: str, mission_id: Optional[str], max_steps: Optional[int], replan: Optional[str] = None,
-            profile: Optional[str] = None):
+            profile: Optional[str] = None, role_action=None, role_request_id=None, no_apply=False):
     """Run a goal-driven mission: HEAD plans milestones and decides on your behalf until the goal is done."""
     from core import autopilot
     from core.chat_manager import ChatManager
     from core.mission import MissionRunner, MissionStore, latest_deliverable
     from core.bootstrap import prepare_project
+    from core.project_roles import project_policy
+    from core.file_lock import LockBusy
 
     config = load_config()
     if max_steps:
@@ -162,6 +167,12 @@ def mission(project: str, goal: str, mission_id: Optional[str], max_steps: Optio
 
     runner = MissionRunner(lambda: Orchestrator(config=load_config()), MissionStore(), notify)
     if not mission_id:
+        policy = project_policy(project)
+        if policy:
+            created = runner.create(project, goal, None, config=config, profile=profile, source="cli",
+                                    role_policy=policy, auto_apply="off" if no_apply else None)
+            _run_cli_mission(runner, created["mission_id"])
+            return
         orch = Orchestrator(config=config)
         previous = latest_deliverable(project)
         context = orch._read_project_context(previous or project)
@@ -181,9 +192,19 @@ def mission(project: str, goal: str, mission_id: Optional[str], max_steps: Optio
         if gate["escalate"]:
             notify(f"사용자 결정 필요: {gate['escalate']}")
             return
-        mission_id = runner.create(project, goal, gate["order"], config=config, notes=gate["notes"], profile=profile, source="cli")["mission_id"]
+        mission_id = runner.create(project, goal, gate["order"], config=config, notes=gate["notes"], profile=profile, source="cli",
+                                   auto_apply="off" if no_apply else None)["mission_id"]
         notify(f"미션 시작 {mission_id}")
     else:
+        existing = runner.store.load(mission_id)
+        if not existing:
+            raise click.ClickException("미션을 찾을 수 없습니다.")
+        if (existing.get("role_state") or {}).get("pending"):
+            try:
+                runner.resolve_role(mission_id, role_action, role_request_id)
+            except (ValueError, LockBusy) as exc:
+                _print_role_request(existing)
+                raise click.ClickException(str(exc)) from exc
         if max_steps:
             existing = runner.store.load(mission_id)
             existing["max_steps"] = max(max_steps, len(existing["steps"]) + 1)
@@ -191,12 +212,27 @@ def mission(project: str, goal: str, mission_id: Optional[str], max_steps: Optio
             notify(f"미션 {mission_id} 단계 예산을 {existing['max_steps']}로 조정")
         if replan:
             existing = runner.store.load(mission_id)
+            if not existing["steps"]:
+                raise click.ClickException("첫 작업 명세가 만들어지기 전에는 재계획할 수 없습니다.")
             existing["steps"][-1]["operator_replan"] = replan
             runner.store.save(existing)
             notify(f"미션 {mission_id}: 멈춘 단계를 운영자가 재계획으로 돌려보냄 - {replan}")
         runner.reopen(mission_id)
+    _run_cli_mission(runner, mission_id)
+
+
+def _run_cli_mission(runner, mission_id):
     final = runner.run(mission_id)
     click.echo(f"=== Mission {mission_id}: {final['status']} ===")
+    _print_role_request(final)
+
+
+def _print_role_request(mission):
+    pending = (mission.get("role_state") or {}).get("pending")
+    if pending:
+        actions = "approve|reject" if pending["provider"] else "retry"
+        click.echo(f"{pending['role'].upper()} · {pending['provider'] or '대체 AI 없음'} · {pending['reason']}")
+        click.echo(f'--mission-id {mission["mission_id"]} --role-action {actions} --role-request-id {pending["id"]}')
 
 
 def _print_summary(summary: dict):

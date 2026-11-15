@@ -44,9 +44,11 @@ async function getJSON(url){const r=await fetch(url,{cache:'no-store'});if(!r.ok
 
 // ------------------------------------------------------------------ model
 const CLI={claude:'ANTHROPIC',antigravity:'GOOGLE',openai:'OPENAI'},CLI_OF={ANTHROPIC:'claude',GOOGLE:'antigravity',OPENAI:'openai'};
-let roleSettings=null,roleToken=null;                 // what the NEXT task will use (data/role_settings.json via /ops/roles)
-async function pollRoles(){try{const r=await getJSON('/ops/roles');roleSettings=r.roles;roleToken=r.csrf;repaint();}catch(e){/* keep the last known roles */}}
+let roleSettings=null,roleToken=null,roleProject=null,projectPolicy=null;                 // what the NEXT task will use (data/role_settings.json via /ops/roles)
+async function pollRoles(){try{const r=await getJSON('/ops/roles');roleSettings=r.roles;roleToken=r.csrf;roleProject=r.project;projectPolicy=r.project_policy;
+  $('btn-project-roles').disabled=!roleProject;repaint();}catch(e){/* keep the last known roles */}}
 function assignment(){
+  if(projectPolicy&&!isLiveNow())return Object.fromEntries(ROLES.map(role=>[role,CLI[projectPolicy[role.toLowerCase()][0]]]));
   if(roleSettings&&!isLiveNow())return {HEAD:CLI[roleSettings.head],BUILDER:CLI[roleSettings.builder],REVIEWER:CLI[roleSettings.reviewer]};
   const a={...DEFAULT_ASSIGN},prov=(status&&status.providers)||{};
   for(const [p,info] of Object.entries(prov))if(info&&ROLES.includes(info.role)&&AI[p])a[info.role]=p;
@@ -56,6 +58,7 @@ function isLiveNow(){const a=activity||{};return (a.working_now||[]).length>0||(
 function openRoleMenu(label){
   const menu=$('role-menu'),slot=Number(label.dataset.slot),role=ROLES[slot];
   if(!roleSettings||replay){return;}
+  if(projectPolicy){openProjectRoles();return;}
   if(!menu.hidden&&menu.dataset.slot===String(slot)){menu.hidden=true;return;}
   menu.dataset.slot=String(slot);menu.replaceChildren(el('p',ROLE_KO[role]+' 를 맡을 AI'+(isLiveNow()?' · 진행 중인 작업은 그대로, 다음 작업부터 적용':'')));
   const key=role.toLowerCase();
@@ -95,9 +98,14 @@ function liveModel(){
   if(!usage[win])win=usage.today?'today':'all';
   const today=(usage.today&&usage.today.by_provider)||{},stats={};
   for(const p of Object.keys(AI))stats[p]=today[p]?'오늘 '+today[p].calls+'회 · '+(today[p].exact_tokens<today[p].tokens?'~':'')+tok(today[p].tokens)+' 토큰':'오늘 호출 없음';
-  return {mode:'live',working,assign:assignment(),...phaseOf(working,verifying,!!(focus&&focus.live)),
+  const assign=assignment();
+  if(focus?.live&&focus.role_assignment){
+    for(const [role,provider] of Object.entries(focus.role_assignment))assign[role.toUpperCase()]=CLI[provider];
+  }
+  return {mode:'live',working,assign,...phaseOf(working,verifying,!!(focus&&focus.live)),
     mission:focus&&{goal:focus.goal,project:focus.project,status:focus.status,live:focus.live,max:Math.max(focus.max_steps||0,focus.steps.length),
-      steps:focus.steps.map(s=>({index:s.index,state:s.state,tests:s.tests})),passed:focus.passed_steps,updated:utc(focus.updated_at),id:focus.mission_id,
+      steps:focus.steps.map(s=>({index:s.index,state:s.state,tests:s.tests,reviewRoles:s.review_roles})),
+      roleEvents:focus.role_events,rolePending:focus.role_pending,passed:focus.passed_steps,updated:utc(focus.updated_at),id:focus.mission_id,
       deliverable:focus.deliverable,applied:focus.applied,applyState:focus.apply_state,source:focus.source,profile:focus.profile},
     usage:usage[win]||{by_role:{},by_provider:{},total:{calls:0,seconds:0,tokens:0,exact_tokens:0}},windows:{mission:!!usage.mission,today:!!usage.today,all:!!usage.all},
     calls:(a.recent_calls||[]).slice(0,6).map(c=>({key:c.at+c.role+c.provider,role:c.role,provider:c.provider,seconds:c.seconds,tokens:c.tokens,exact:c.exact,status:c.status,at:utc(c.at)})),
@@ -140,13 +148,15 @@ function tickTimer(){
 }
 function paintMission(m){
   const ms=m.mission,badge=$('mission-badge'),steps=$('mission-steps');
+  paintMissionRoles(ms,m.mode==='live');
   if(!ms){badge.textContent='—';badge.className='badge';$('mission-goal').textContent='아직 미션 기록이 없습니다. 지시를 보내면 여기에 단계별 진행이 표시됩니다.';steps.replaceChildren();$('mission-meta').textContent='';return;}
   const running=ms.status==='RUNNING',b=running?(ms.live?['진행 중','run']:['중단됨 · 재개 대기','warn']):(MISSION_BADGE[ms.status]||[ms.status,'']);
   badge.textContent=b[0];badge.className='badge '+b[1];$('mission-goal').textContent=ms.goal;
   while(steps.children.length>ms.max)steps.lastChild.remove();
   while(steps.children.length<ms.max)steps.append(el('span',String(steps.children.length+1)));
   for(let i=0;i<ms.max;i++){const s=ms.steps.find(x=>x.index===i+1),chip=steps.children[i];
-    chip.className=s?(STEP_CLASS[s.state]||'run'):'todo';chip.title=s?(i+1)+'단계 · '+(STATE_KO[s.state]||'진행 중'):'남은 단계 예산';}
+    chip.className=s?(STEP_CLASS[s.state]||'run'):'todo';chip.title=s?(i+1)+'단계 · '+(STATE_KO[s.state]||'진행 중')+
+      (s.reviewRoles?.same_ai?' · 동일 AI 검수':''):'남은 단계 예산';}
   const last=[...ms.steps].reverse().find(s=>s.tests);
   $('mission-meta').textContent=ms.passed+'개 단계 통과 · '+ms.steps.length+'/'+ms.max+'단계 사용'+(last?' · 테스트 '+last.tests.passed+'/'+last.tests.total:'');
   paintDelivery(m);
@@ -167,6 +177,94 @@ async function decideMission(id,action,extra){
     notice(msg);Trinity.pulse(out.status==='applied'?PULSE.done:out.status==='blocked'?PULSE.warn:PULSE.ok);}
   catch(e){notice('요청 실패 · '+e.message);}
   finally{deliveryBusy=false;pollActivity();}
+}
+let roleDecisionBusy=false;
+async function postRoleRequest(path,payload){
+  const response=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Solomon-Bridge':roleToken},
+                                   body:JSON.stringify(payload)});
+  const result=await response.json();
+  if(!response.ok)throw Error(result.error||'역할 변경에 실패했습니다.');
+  return result;
+}
+async function openProjectRoles(){
+  await pollRoles();
+  if(!roleProject)return;
+  const dialog=$('project-roles-dialog'),form=$('project-roles-form'),fields=$('project-role-fields');
+  if(dialog.open)return;
+  const project=roleProject;
+  $('project-roles-path').textContent=project;
+  $('project-roles-error').textContent='';
+  fields.replaceChildren();
+  for(const role of ROLES){
+    const key=role.toLowerCase(),row=el('fieldset'),choices=projectPolicy?.[key]||[roleSettings[key]];
+    row.append(el('legend',ROLE_KO[role]));
+    ['기본 AI','첫 번째 대체 AI','두 번째 대체 AI'].forEach((label,index)=>{
+      const control=el('label',label),select=el('select');
+      select.name=key;
+      if(index)select.append(new Option('사용 안 함',''));
+      for(const [provider,domain] of Object.entries(CLI))select.append(new Option(AI[domain].name,provider));
+      select.value=choices[index]||'';
+      control.append(select);row.append(control);
+    });
+    fields.append(row);
+  }
+  form.onsubmit=async event=>{
+    const action=event.submitter?.value;
+    if(action==='cancel')return;
+    event.preventDefault();
+    const values=new FormData(form);
+    const policy=action==='reset'?null:Object.fromEntries(ROLES.map(role=>{
+      const key=role.toLowerCase();return [key,values.getAll(key).filter(Boolean)];
+    }));
+    const buttons=[...form.querySelectorAll('button')];
+    buttons.forEach(button=>button.disabled=true);
+    try{
+      await postRoleRequest('/ops/project-roles',{project,policy});
+      dialog.close();await pollRoles();notice('저장했습니다. 새 미션부터 적용됩니다.');
+    }catch(error){$('project-roles-error').textContent=error.message;}
+    finally{buttons.forEach(button=>button.disabled=false);}
+  };
+  dialog.showModal();
+}
+function paintMissionRoles(mission,live){
+  const box=$('mission-roles');
+  if(!live||!mission){box.replaceChildren();delete box.dataset.key;return;}
+  const key=JSON.stringify([mission.id,mission.roleEvents,mission.rolePending,mission.steps.map(s=>s.reviewRoles)]);
+  if(box.dataset.key===key)return;
+  box.dataset.key=key;
+  box.replaceChildren();
+  if(mission.steps.some(s=>s.reviewRoles?.same_ai))box.append(el('p','동일 AI 검수','badge warn'));
+  if(mission.roleEvents?.length){
+    const details=el('details');details.append(el('summary','AI 전환 기록 ('+mission.roleEvents.length+'건)'));
+    for(const event of mission.roleEvents){
+      details.append(el('p',event.role.toUpperCase()+' · '+AI[CLI[event.from]].name+' → '+AI[CLI[event.to]].name+' · '+event.reason));
+    }
+    box.append(details);
+  }
+  const pending=mission.rolePending;
+  if(!pending)return;
+  box.append(el('p',pending.role.toUpperCase()+' · '+pending.reason));
+  if(pending.provider)box.append(el('p',AI[CLI[pending.provider]].name+'을(를) 이 미션의 대체 AI로 사용하시겠습니까?'));
+  const controls=el('div','','delivery-actions');
+  for(const [action,label] of pending.provider?[['approve','이번 미션에서 사용'],['reject','다른 후보 보기']]:[['retry','재시도']]){
+    const button=el('button',label);button.type='button';
+    button.onclick=async()=>{
+      if(roleDecisionBusy)return;
+      roleDecisionBusy=true;
+      for(const control of controls.children)control.disabled=true;
+      try{
+        await postRoleRequest('/ops/mission/role-decision',{mission_id:mission.id,action,request_id:pending.id});
+        notice('미션을 이어서 진행합니다.');
+      }catch(error){notice(error.message);}
+      finally{
+        roleDecisionBusy=false;
+        for(const control of controls.children)control.disabled=false;
+        pollActivity();
+      }
+    };
+    controls.append(button);
+  }
+  box.append(controls);
 }
 function paintDelivery(m){
   let box=$('mission-delivery');
@@ -371,6 +469,7 @@ function setBroadcast(on){
 function start(){
   Trinity.init($('trinity-canvas'),{onFrame});
   if(params.get('broadcast')==='1'||attract)document.body.classList.add('broadcast');   // e.g. an OBS browser source: /?attract=1
+  $('btn-project-roles').onclick=openProjectRoles;
   $('tab-stage').onclick=()=>setView('stage');$('tab-workshop').onclick=()=>setView('workshop');$('attention-go').onclick=()=>setView('workshop');
   $('top-project').onclick=async()=>{const b=$('top-project');if(b.disabled||replay)return;b.disabled=true;
     try{const r=await chooseProjectFolder();if(r)notice(r.ok?'작업 폴더를 바꿨습니다 · '+r.path:'선택할 수 없는 폴더입니다 · '+r.message);}

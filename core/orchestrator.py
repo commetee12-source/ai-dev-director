@@ -12,6 +12,7 @@ from core.safety import SafetyPolicy, ScopeViolationError
 from core.verifier import Verifier
 from core.provider_manager import ProviderManager, ProviderStatus, FailoverMode, ErrorCategory
 from core import autopilot
+from core.project_roles import RolePaused
 from agents.head import BaseHead
 from agents.claude_head import ClaudeHead
 from agents.codex_head import CodexHead
@@ -48,6 +49,29 @@ class Orchestrator:
         self.head = head_agent or self._init_head()
         self.builder = builder_agent or self._init_builder()
         self.reviewer = reviewer_agent or self._init_reviewer()
+
+    mission_roles = None
+    role_logger = logging.getLogger("director.project_roles")
+
+    def select_mission_agent(self, role, provider):
+        current = getattr(self, role)
+        if self._get_agent_domain(current) != self._domain_of(provider):
+            self.config.setdefault(role, {}).update(executable=None, model="cli-default")
+            current = getattr(self, "_init_" + role)(provider)
+            setattr(self, role, current)
+        if role in ("head", "reviewer"):
+            setattr(self, "current_" + role + "_name", self._get_agent_domain(current))
+        return current
+
+    def mission_call(self, role, stage, invoke, *, run_id=None, failure=None, records=None):
+        if self.mission_roles is None:
+            return invoke(getattr(self, role))
+        try:
+            return self.mission_roles.call(self, role, stage, invoke, failure, run_id)
+        except RolePaused:
+            if run_id and records is not None:
+                self._save_json(run_id, "provenance.json", {"run_id": run_id, "records": records})
+            raise
 
     def _init_head(self, provider_override: Optional[str] = None) -> BaseHead:
         head_cfg = self.config.get("head", {})
@@ -488,14 +512,41 @@ class Orchestrator:
             if note not in order.acceptance_criteria:
                 order.acceptance_criteria.append(note)
                 self._save_json(run_id, 'order.json', order)
-        if builder_fn is None and self._proxy():
+        if builder_fn is None and self._proxy() and not self.mission_roles:
             return self._run_builder_autonomous(run_id, order, worktree_path, logger, provenance_records)
-        if builder_fn is None:
+        if builder_fn is None and not self.mission_roles:
             stop_trial = self._claim_trial_for(self.builder, run_id, "BUILDING", logger)
             if stop_trial:
                 return None, stop_trial
         try:
-            builder_result = self.builder.run(order, worktree_path, builder_fn=builder_fn)
+            if self.mission_roles and builder_fn is None:
+                def build(agent):
+                    try:
+                        return agent.run(attempt_order, worktree_path, builder_fn=None)
+                    except Exception as exc:
+                        return BuilderResultSchema(status="FAILED", files_modified=[], commands_run=[],
+                                                   summary="Builder raised an exception", error=str(exc))
+                    finally:
+                        if hasattr(agent, "get_provenance"):
+                            provenance_records.append(agent.get_provenance().model_dump())
+
+                attempts = max(1, int(autopilot.setting(self.config, "builder_attempts", 3)))
+                attempt_order = order
+                for _ in range(attempts):
+                    builder_result = self.mission_call(
+                        "builder", "BUILDING", build, run_id=run_id, records=provenance_records,
+                        failure=lambda result, _: result.error if result.status != "COMPLETED"
+                        and not (result.error or "").startswith(("PERMISSION_", "BUILDER_BUSY")) else None)
+                    error = builder_result.error or ""
+                    if builder_result.status == "COMPLETED" or error.startswith(
+                            ("PERMISSION_", "BUILDER_BUSY", "REFERENCE_INPUT_UNAVAILABLE")):
+                        break
+                    attempt_order = order.model_copy(update={"context": (order.context or "") + "\n"
+                                                             + autopilot.builder_retry_feedback(error, order)})
+            else:
+                builder_result = self.builder.run(order, worktree_path, builder_fn=builder_fn)
+        except RolePaused:
+            raise
         except Exception as e:
             builder_result = BuilderResultSchema(status="FAILED", files_modified=[], commands_run=[],
                                                  summary="Builder raised an exception", error=f"BUILDER_EXCEPTION: {str(e)[:300]}")
@@ -516,7 +567,7 @@ class Orchestrator:
             })
         else:
             b_exit_code = 0 if builder_result.status == "COMPLETED" else 1
-            if hasattr(self.builder, "get_provenance"):
+            if not self.mission_roles and hasattr(self.builder, "get_provenance"):
                 prov = self.builder.get_provenance(exit_code=b_exit_code)
                 provenance_records.append(prov.model_dump())
                 if getattr(prov, "duration_sec", None) is not None:
@@ -532,11 +583,16 @@ class Orchestrator:
             if err.startswith("BUILDER_BUSY"):
                 return builder_result, self._stop(run_id, State.HUMAN_REQUIRED, f"BUILDER_BUSY: {err}", logger, provenance_records, "BUILDER_BUSY")
             logger.warning(f"Builder failed: {err}")
-            stop_summary = self._handle_provider_failure(getattr(self.builder, 'provider', 'google').upper(), err or "Builder failed", run_id, "BUILDING", logger, provenance_records)
-            if stop_summary:
-                return builder_result, stop_summary
+            if not self.mission_roles:
+                stop_summary = self._handle_provider_failure(getattr(self.builder, 'provider', 'google').upper(),
+                                                             err or "Builder failed", run_id, "BUILDING",
+                                                             logger, provenance_records)
+                if stop_summary:
+                    return builder_result, stop_summary
             state = State.TIMEOUT if "TIMEOUT" in err else State.FAIL
             return builder_result, self._stop(run_id, state, f"Builder {'timeout' if state == State.TIMEOUT else 'failed'}: {err}", logger, provenance_records)
+        if self.mission_roles:
+            self._save_json(run_id, "builder_provider.json", {"domain": self._get_agent_domain(self.builder)})
         return builder_result, None
 
     PROVIDER_DOWN = (ErrorCategory.QUOTA, ErrorCategory.AUTH, ErrorCategory.PROVIDER_UNAVAILABLE, ErrorCategory.CONFIG_ERROR)
@@ -823,6 +879,41 @@ class Orchestrator:
                                    provenance_records: list):
         """Trial claim -> review (exceptions recorded, never left uncaught) -> unparseable/CLI-failure handling ->
         provider failover -> provenance. Returns (review_result, stop)."""
+        if self.mission_roles:
+            def review(agent):
+                result = agent.review(order, verification.get("git_diff", ""), verification,
+                                      project_context, worktree_path=worktree_path)
+                self._reviewer_provenance(0 if not review_error(result, agent) else 1, provenance_records)
+                return result
+
+            def review_error(result, agent):
+                info = getattr(agent, "last_execution_info", {}) or {}
+                findings = result.p0 + [result.summary]
+                if info.get("exit_code") not in (None, 0) or any(
+                        "timeout:" in text.lower() or "unparseable_review" in text.lower() for text in findings):
+                    return info.get("stderr") or " ".join(findings) or "Reviewer CLI failed"
+                return None
+
+            for _ in range(2):
+                try:
+                    result = self.mission_call("reviewer", "REVIEWING", review, failure=review_error,
+                                               run_id=run_id, records=provenance_records)
+                    error = review_error(result, self.reviewer)
+                except RolePaused:
+                    raise
+                except Exception as exc:
+                    error = str(exc)
+                if not error:
+                    self._save_json(run_id, "review.json", result)
+                    builder = (self._load_json(run_id, "builder_provider.json") or {}).get("domain")
+                    reviewer = self._get_agent_domain(self.reviewer)
+                    roles = {"builder": builder, "reviewer": reviewer, "same_ai": builder == reviewer}
+                    self._save_json(run_id, "review_roles.json", roles)
+                    self.mission_roles.record_review(run_id, roles)
+                    self.sm.log_audit(run_id, reviewer, "CODE_REVIEW", json.dumps(result.model_dump()))
+                    return result, None
+            return None, self._stop(run_id, State.FAIL, f"REVIEWER_EXECUTION_FAILURE: {error}",
+                                    logger, provenance_records)
         if self._proxy():
             return self._run_reviewer_autonomous(run_id, order, verification, project_context, worktree_path, logger, provenance_records)
         git_diff = verification.get("git_diff", "") if verification else ""
@@ -910,6 +1001,18 @@ class Orchestrator:
                                    verification: Dict[str, Any], review_result: ReviewResultSchema, worktree_path: str,
                                    logger: logging.Logger, provenance_records: list):
         """HEAD decision with provider failure handling / Claude failover. Returns (decision, stop)."""
+        if self.mission_roles:
+            try:
+                decision = self.mission_call(
+                    "head", "DECIDING",
+                    lambda agent: agent.decide(order, builder_result, verification, review_result, cwd=worktree_path),
+                    run_id=run_id, records=provenance_records)
+            except RolePaused:
+                raise
+            except Exception as exc:
+                return None, self._stop(run_id, State.FAIL, f"HEAD_DECISION_FAILED: {exc}",
+                                        logger, provenance_records)
+            return decision, None
         if self._proxy():
             return self._run_decision_autonomous(run_id, order, builder_result, verification, review_result,
                                                  worktree_path, logger, provenance_records)
@@ -1079,7 +1182,7 @@ class Orchestrator:
         rev_family = getattr(self.reviewer, "agent_family", rev_prov).lower()
         is_both_claude = (head_prov in ("claude", "anthropic") and rev_prov in ("claude", "anthropic"))
         is_same_family = (head_family == rev_family and head_family not in ("mock", "unknown", "openai"))
-        if (is_both_claude or is_same_family) and self._proxy():
+        if (is_both_claude or is_same_family) and (self._proxy() or self.mission_roles):
             logger.warning(f"Reduced independence: HEAD ({head_prov}) and REVIEWER ({rev_prov}) share a provider after failover; "
                            "PASS kept on the user's delegated policy (tests + review green), recorded in the rationale.")
             decision.rationale = (decision.rationale or "") + f" [REDUCED_INDEPENDENCE: HEAD and REVIEWER both {head_family} after provider failover]"
@@ -1252,6 +1355,8 @@ class Orchestrator:
                 return self._finalize(run_id, decided, reviewed, logger, provenance_records,
                     order=order, builder_result=built, verification=verified, worktree_path=worktree_path)
         final_state = self.apply_final_pass_gate(decision, review_result, logger)
+        if (self._load_json(run_id, "review_roles.json") or {}).get("same_ai"):
+            decision.rationale = (decision.rationale or "") + " [동일 AI 검수]"
         evidence = self.final_evidence(run_id, order, worktree_path)
         evidence["head_decision"] = decision.decision
         evidence["reviewer_verdict"] = getattr(review_result, "verdict", None)
@@ -1324,7 +1429,7 @@ class Orchestrator:
         req_builder = self.config.get("builder", {}).get("provider", "antigravity")
         req_reviewer = self.config.get("reviewer", {}).get("provider", "codex")
 
-        if not is_mock_run:
+        if not is_mock_run and not self.mission_roles:
             self.pm.check_health()
             # RECOVERING providers are planning candidates only; a trial is claimed at the moment of actual use
             cands = self.pm.mark_trial_candidates()
@@ -1376,7 +1481,7 @@ class Orchestrator:
             self.current_reviewer_name = getattr(self.reviewer, "provider", "CODEX").upper()
 
         # 0.2 Sanity check for assigned agents
-        if not is_mock_run and builder_fn is None:
+        if not is_mock_run and builder_fn is None and not self.mission_roles:
             for role_name in ("HEAD", "BUILDER", "REVIEWER"):
                 agent = getattr(self, role_name.lower())
                 exe = getattr(agent, "executable", None)
@@ -1680,6 +1785,12 @@ class Orchestrator:
             raise ValueError(f"Run {run_id} not found in database.")
 
         curr_state = run["current_state"]
+        if not self.mission_roles:
+            from core.mission import MissionStore
+            owner = (self._load_json(run_id, "mission_base.json") or {}).get("mission_id")
+            mission = MissionStore().load(owner) if owner else None
+            if mission and mission.get("role_policy"):
+                raise ValueError("프로젝트 역할 설정이 있는 실행은 미션에서 재개하세요.")
         if curr_state in TERMINAL_STATES:
             return {
                 "run_id": run_id,
@@ -1890,6 +2001,7 @@ class Orchestrator:
             "baseline_verification": self._load_json(run_id, "baseline_verification.json"),
             "builder": builder_result.model_dump() if builder_result else self._load_json(run_id, "builder.json"),
             "verification": verification or self._load_json(run_id, "verification.json"),
+            "review_roles": self._load_json(run_id, "review_roles.json"),
             "review": review_result.model_dump() if review_result else self._load_json(run_id, "review.json"),
             "decision": decision.model_dump() if decision else self._load_json(run_id, "decision.json")
         }

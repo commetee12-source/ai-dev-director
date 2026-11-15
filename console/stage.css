@@ -276,3 +276,27 @@ body.broadcast .slot-name{font-size:25px}
 body.offline #stage,body.offline #stage canvas{animation-play-state:paused}
 #btn-halt{color:#ffd37a;border-color:rgba(255,211,122,.45)}
 #btn-halt:hover{background:rgba(255,211,122,.14);border-color:#ffd37a}
+
+#project-roles-dialog {
+  color: #f2f5fd;
+  background: #11192a;
+  border: 1px solid #465471;
+  border-radius: 14px;
+  width: min(40rem, 90vw);
+  max-height: 85vh;
+  overflow: auto;
+}
+#project-roles-dialog::backdrop { background: #010612b3; }
+#project-roles-path, #mission-roles p { overflow-wrap: anywhere; }
+#project-roles-dialog fieldset {
+  border: 1px solid #465471;
+  display: flex;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin: 0 0 1rem;
+}
+#project-roles-dialog label { display: grid; gap: 0.25rem; }
+#project-roles-dialog select { padding: 0.35rem; color: #f2f5fd; background: #1d2940; }
+#project-roles-error { color: #ffb2a3; }
+#mission-roles:not(:empty) { margin-top: 0.5rem; }
+#mission-roles details { max-height: 10rem; overflow: auto; }

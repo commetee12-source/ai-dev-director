@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from core import autopilot
+from core.project_roles import MissionRoles, RolePaused
+from core.file_lock import FileLock
 from core.state_machine import State, TERMINAL_STATES
 from schemas.order import OrderSchema
 
@@ -49,9 +51,13 @@ class MissionStore:
                 mission["stopped_at"] = current.get("stopped_at")
         mission["updated_at"] = _now()
         self.base.mkdir(parents=True, exist_ok=True)
-        tmp = self._path(mission["mission_id"]).with_suffix(".tmp")
-        tmp.write_text(json.dumps(mission, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-        os.replace(tmp, self._path(mission["mission_id"]))
+        path = self._path(mission["mission_id"])
+        tmp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        try:
+            tmp.write_text(json.dumps(mission, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def load(self, mission_id: str) -> Optional[Dict[str, Any]]:
         p = self._path(mission_id)
@@ -120,9 +126,10 @@ class MissionRunner:
         self.notify = notify or (lambda text, run_id=None, role="SYSTEM": None)
 
     # ------------------------------------------------------------------ lifecycle
-    def create(self, project_path: str, goal: str, first_order: OrderSchema, config: Optional[dict] = None,
+    def create(self, project_path: str, goal: str, first_order: Optional[OrderSchema], config: Optional[dict] = None,
                notes: Optional[List[str]] = None, base_worktree: Optional[str] = None, profile: Optional[str] = None,
-               source: str = "chat", request_id: Optional[str] = None, auto_apply: Optional[str] = None) -> Dict[str, Any]:
+               source: str = "chat", request_id: Optional[str] = None, auto_apply: Optional[str] = None,
+               role_policy=None, chat_history=None) -> Dict[str, Any]:
         if base_worktree is None and autopilot.setting(config, "continue_from_last_deliverable", True):
             base_worktree = latest_deliverable(project_path, self.store)
         knobs = autopilot.profile_overrides(config, profile)
@@ -138,23 +145,56 @@ class MissionRunner:
             "base_worktree": base_worktree, "continued_from": base_worktree,
             "summary": "", "blocked_reason": None, "owner_pid": None, "applied": None,
             "steps": [{"index": 1, "order": first_order.model_dump(), "entry_notes": list(notes or []),
-                       "run_id": None, "result": None}],
+                       "run_id": None, "result": None}] if first_order else [],
         }
+        if role_policy is not None:
+            mission["role_policy"] = role_policy
+            mission["role_state"] = {"assigned": {role: providers[0] for role, providers in role_policy.items()}}
+            if not first_order:
+                mission["intake"] = {"history": chat_history or []}
         self.store.save(mission)
         return mission
 
+    def _lock(self, mission_id):
+        return FileLock(self.store.base / (mission_id + ".lock"))
+
+    def resolve_role(self, mission_id, action, request_id):
+        with self._lock(mission_id):
+            mission = self.store.load(mission_id)
+            if not mission or mission["status"] != "BLOCKED":
+                raise ValueError("대체 AI를 기다리는 미션이 아닙니다.")
+            MissionRoles.decide(mission.get("role_state") or {}, action, request_id)
+            mission.update(status="RUNNING", blocked_reason=None)
+            self.store.save(mission)
+            return mission
+
     def run(self, mission_id: str) -> Dict[str, Any]:
-        """Blocking mission loop. Safe to call again after a crash/restart: it continues from persisted state."""
+        """Blocking mission loop. Continues from the persisted state after a restart."""
+        with self._lock(mission_id):
+            return self._run_locked(mission_id)
+
+    def _run_locked(self, mission_id):
         mission = self.store.load(mission_id)
         if not mission:
             raise ValueError(f"mission {mission_id} not found")
+        if mission["status"] != "RUNNING":
+            return mission
         mission["owner_pid"] = os.getpid()
         self.store.save(mission)
         from core import usage
         usage.set_context(mission_id=mission_id)
         try:
             while mission["status"] == "RUNNING":
-                mission = self._advance(mission)
+                try:
+                    mission = self._advance(mission)
+                except RolePaused as exc:
+                    fresh = self.store.load(mission_id)
+                    if fresh and fresh["status"] == "STOPPED":
+                        mission = fresh
+                        break
+                    mission.update(status="BLOCKED", blocked_reason=str(exc))
+                    self.store.save(mission)
+                    self.notify(f"미션 일시 중지 · {exc}")
                 fresh = self.store.load(mission_id)
                 if fresh and fresh.get("status") == "STOPPED":      # the operator pressed 작업 정지 during this step
                     mission = fresh
@@ -168,18 +208,74 @@ class MissionRunner:
     def reopen(self, mission_id: str) -> Optional[Dict[str, Any]]:
         """A BLOCKED/INCOMPLETE mission continues (e.g. after the user approved the blocking run)."""
         mission = self.store.load(mission_id)
-        if not mission or mission["status"] == "DONE":
+        if not mission or mission["status"] == "DONE" or (mission.get("role_state") or {}).get("pending"):
             return mission
         mission["status"], mission["blocked_reason"] = "RUNNING", None
         mission["stopped_at"] = None
         self.store.save(mission, force=True)
         return mission
 
+    def route_roles(self, orch, mission):
+        if mission.get("role_policy") is None:
+            return orch.head
+        orch.config.setdefault("builder", {})["mode"] = "proposal"
+        from agents.antigravity_builder import AntigravityBuilder
+        if type(orch.builder) is AntigravityBuilder:
+            orch.builder = orch._init_builder()
+        def persist():
+            self.store.save(mission)
+            if mission["status"] == "STOPPED":
+                raise RolePaused(mission.get("blocked_reason") or "작업 정지")
+
+        orch.mission_roles = MissionRoles(mission, persist)
+        return RoutedHead(orch)
+
+    def _intake(self, orch, mission, head):
+        project = mission["project_path"]
+        intake = mission["intake"]
+        if "response" not in intake:
+            where = mission.get("base_worktree") or project
+            from core import usage
+            usage.set_context(role="HEAD", stage="CHAT", run_id=None)
+            response = head.chat(mission["goal"], orch._read_project_context(where), intake["history"])
+            intake["response"] = response
+            intake.pop("history", None)
+            self.store.save(mission)
+        response = intake["response"]
+        if response.get("type") == "QUESTION":
+            self.notify(response.get("message", ""), role="HEAD")
+            mission.pop("intake")
+            return self._finish(mission, "DONE", summary=response.get("message", ""))
+        if response.get("type") != "DEV_TASK" or "order" not in response:
+            return self._finish(mission, "FAILED", blocked="HEAD did not produce a work order")
+        from core.entry_repair import repair_root_scope
+        order, notes = repair_root_scope(OrderSchema(**response["order"]), project, head)
+        gate = autopilot.entry_gate(order, project, head, cwd=project)
+        step = {"index": 1, "order": gate["order"].model_dump(), "entry_notes": notes + gate["notes"],
+                "run_id": None, "result": None}
+        mission["steps"].append(step)
+        mission.pop("intake")
+        self.notify(response.get("message", ""), role="HEAD")
+        if gate["escalate"]:
+            step["run_id"] = self._record_escalation(orch, mission, gate["order"], gate["escalate"])
+            step["result"] = self._evidence(orch, step["run_id"])
+            return self._finish(mission, "BLOCKED", blocked=gate["escalate"])
+        self.store.save(mission)
+        return mission
+
     # ------------------------------------------------------------------ one step
     def _advance(self, mission: Dict[str, Any]) -> Dict[str, Any]:
+        orch = self.factory()
+        head = self.route_roles(orch, mission)
+        if mission.get("intake") is not None:
+            try:
+                return self._intake(orch, mission, head)
+            except RolePaused:
+                raise
+            except Exception as exc:
+                return self._finish(mission, "FAILED", blocked=f"HEAD: {str(exc)[:300]}")
         step = mission["steps"][-1]
         total = mission["max_steps"]
-        orch = self.factory()
         knobs = autopilot.profile_overrides(orch.config, mission.get("profile"))
         if knobs:                                              # the profile's budgets apply to every run of this mission
             orch.config.setdefault("autonomy", {}).update({k: v for k, v in knobs.items() if k != "max_steps"})
@@ -211,7 +307,7 @@ class MissionRunner:
                     return self._finish(mission, "BLOCKED", blocked=detail or result["final_state"])
                 # Second look as the user's proxy: only money, credentials, irreversible external actions or
                 # security wait for the user. HEAD's verdict is recorded; if it escalates, the mission blocks.
-                ok, why, source = autopilot.proxy_verdict(orch.head, (
+                ok, why, source = autopilot.proxy_verdict(head, (
                     "A milestone's final decision asked the user (USER_DECISION). Under the user's delegation only "
                     "payments/paid services, credentials, live-money trading, irreversible external actions or security "
                     "violations may go to the user. APPROVE if this can instead be resolved by re-planning the next "
@@ -229,7 +325,12 @@ class MissionRunner:
             result["treated_as"] = treated
             self.store.save(mission)
 
-        plan = self._plan(orch, mission)
+        plan = step.get("next_plan")
+        if plan is None:
+            plan = self._plan(orch, mission)
+            if mission.get("role_policy") and str(plan.get("status", "")).upper() == "CONTINUE":
+                step["next_plan"] = plan
+                self.store.save(mission)
         status = str(plan.get("status", "")).upper()
         if status == "DONE":
             return self._finish(mission, "DONE", summary=plan.get("summary") or plan.get("reason", ""))
@@ -265,12 +366,15 @@ class MissionRunner:
         if (plan.get("build_on_last_attempt") is True and result["final_state"] != State.PASS
                 and attempt_wt and Path(attempt_wt).is_dir()):
             # HEAD judged the failed attempt worth keeping: continue from it rather than starting over
-            mission["base_worktree"] = builds_on = attempt_wt
-        gate = autopilot.entry_gate(order, mission["project_path"], orch.head,
-                                    cwd=mission.get("base_worktree") or mission["project_path"])
+            builds_on = attempt_wt
+        gate = autopilot.entry_gate(order, mission["project_path"], head,
+                                    cwd=builds_on or mission.get("base_worktree") or mission["project_path"])
+        if builds_on:
+            mission["base_worktree"] = builds_on
         nxt = {"index": len(mission["steps"]) + 1, "order": gate["order"].model_dump(),
                "entry_notes": gate["notes"], "plan_summary": plan.get("summary", ""), "run_id": None, "result": None,
                "builds_on_failed_attempt": builds_on}
+        step.pop("next_plan", None)
         mission["steps"].append(nxt)
         if gate["escalate"]:
             nxt["run_id"] = self._record_escalation(orch, mission, gate["order"], gate["escalate"])
@@ -302,6 +406,8 @@ class MissionRunner:
         self.notify(f"[미션 {step['index']}/{mission['max_steps']}] 실행 시작: {order.goal[:300]}", run_id=rid)
         try:
             orch.run(project, order.goal, run_id=rid, order=order, base_worktree=mission.get("base_worktree"))
+        except RolePaused:
+            raise
         except Exception as exc:
             row = orch.sm.get_run(rid) or {}
             if row.get("current_state") not in TERMINAL_STATES:
@@ -335,7 +441,11 @@ class MissionRunner:
         for attempt in range(4):
             tried.add(orch._get_agent_domain(orch.head))
             try:
-                plan = orch.head.plan_next(mission["goal"], history, context, cwd=where) or {}
+                if mission.get("role_policy"):
+                    plan = orch.mission_call("head", "MISSION_PLANNING", lambda agent: agent.plan_next(
+                        mission["goal"], history, context, cwd=where)) or {}
+                else:
+                    plan = orch.head.plan_next(mission["goal"], history, context, cwd=where) or {}
                 status = str(plan.get("status", "")).upper()
                 if status == "CONTINUE":
                     problems = autopilot.order_conflicts(OrderSchema(**(plan.get("order") or {})))
@@ -353,10 +463,12 @@ class MissionRunner:
                 if status in ("DONE", "BLOCKED"):
                     return plan
                 err = f"invalid plan status {status!r}"
+            except RolePaused:
+                raise
             except Exception as exc:
                 err = str(exc)[:300]
             orch.sm.log_audit(last_run, "ORCHESTRATOR", "MISSION_PLAN_RETRY", f"attempt {attempt + 1}: {err}")
-            if attempt >= 1 and not orch._swap_agent("head", last_run, _NullLogger(), tried, "MISSION_PLANNING", err):
+            if not mission.get("role_policy") and attempt >= 1 and not orch._swap_agent("head", last_run, _NullLogger(), tried, "MISSION_PLANNING", err):
                 break
         return {"status": "STALLED", "reason": err, "summary": ""}
 
@@ -374,6 +486,7 @@ class MissionRunner:
             "stop_detail": ((trans[-1].get("details") if trans else "") or "")[:1500],
             "tests": ver.get("test_counts"), "verification": (ver.get("summary") or "")[:600],
             "review_verdict": rev.get("verdict"),
+            "review_roles": orch._load_json(run_id, "review_roles.json"),
             "review_findings": (list(rev.get("p0") or []) + list(rev.get("p1") or []) + list(rev.get("p2") or []))[:10],
             "head_rationale": (dec.get("rationale") or "")[:1200],
             "files_changed": bld.get("files_modified"),
@@ -407,7 +520,7 @@ class MissionRunner:
                 f"목표: {mission['goal'][:300]}\n{mission['summary'][:1500]}\n결과물 위치(작업본): {where}")
         if blocked:
             text += f"\n사유: {blocked[:600]}"
-        self.notify(text, run_id=mission["steps"][-1].get("run_id"), role="HEAD")
+        self.notify(text, run_id=(mission["steps"][-1].get("run_id") if mission["steps"] else None), role="HEAD")
         self._auto_apply(mission)
         return mission
 
@@ -434,6 +547,21 @@ class MissionRunner:
             why = "; ".join(result.get("blocks") or []) or result.get("reason") or result.get("error") or result.get("status")
             self.notify(f"결과물을 자동 적용하지 않았습니다 ({result.get('status')}): {str(why)[:400]}. "
                         f"작업본: {mission.get('base_worktree')}", run_id=rid)
+
+
+class RoutedHead:
+    """Policy checks that need another HEAD call use the mission's own routing."""
+    def __init__(self, orch):
+        self.orch = orch
+
+    def chat(self, *args, **kwargs):
+        return self.orch.mission_call("head", "CHAT", lambda agent: agent.chat(*args, **kwargs))
+
+    def create_order(self, *args, **kwargs):
+        return self.orch.mission_call("head", "ENTRY_REVIEW", lambda agent: agent.create_order(*args, **kwargs))
+
+    def proxy_decide(self, *args, **kwargs):
+        return self.orch.mission_call("head", "ENTRY_REVIEW", lambda agent: agent.proxy_decide(*args, **kwargs))
 
 
 class _NullLogger:

@@ -24,6 +24,9 @@ from schemas.order import OrderSchema
 from director import load_config
 from core.result_manager import ResultManager
 from core import autopilot
+from core.project_roles import RolePaused, project_policy
+from core.file_lock import LockBusy
+from core.role_settings import DOMAINS
 from core.mission import MissionRunner, MissionStore, missions_to_resume, latest_deliverable
 import dashboard_i18n as I18N
 import time as _time
@@ -289,11 +292,21 @@ def _configured_head_domain() -> str:
     return ProviderManager.domain_for_provider(prov)
 
 
-def _effective_mode_preview() -> dict:
-    """Read-only mode preview for the page: identical policy to the chat gate (candidate = HEAD only)."""
+def _effective_mode_preview(policy=None) -> dict:
+    """Read-only preview of the next chat's eligible HEAD providers."""
+    manager = ProviderManager()
+    if policy:
+        head_candidates = [DOMAINS[provider] for provider in policy["head"]]
+        preview = manager.get_effective_mode_for_next_run(only=head_candidates)
+        head = next((domain for domain in head_candidates if domain in preview["usable"]), None)
+        preview["mode"] = (FailoverMode.NORMAL if head == head_candidates[0]
+                           else FailoverMode.DEGRADED if head else FailoverMode.STOP)
+        preview["project_hint"] = (f"프로젝트 HEAD · {I18N.PROVIDER_LABEL[head][2]} 사용 가능" if head
+                                   else "프로젝트 HEAD의 후보를 사용할 수 없어 대체 AI 확인이 필요합니다.")
+        return preview
     head_domain = _configured_head_domain()
     only = [head_domain] if head_domain not in ("MOCK", "UNKNOWN") else []
-    return ProviderManager().get_effective_mode_for_next_run(only=only)
+    return manager.get_effective_mode_for_next_run(only=only)
 
 
 def _recovery_trial_line(preview: dict, providers: dict) -> str:
@@ -531,6 +544,7 @@ def inspect_run(run_id: str) -> dict:
         "changed_files": changed, "diff_stat": diff_stat, "file_diffs": file_diffs,
         "builder": {"provider": bprov.get("provider"), "version": bprov.get("version"), "exit_code": bprov.get("exit_code"),
                     "duration_sec": bprov.get("duration_sec"), "status": builder.get("status"), "files_modified": builder.get("files_modified")},
+        "review_roles": orch._load_json(run_id, "review_roles.json"),
         "tests": {"baseline": baseline.get("test_counts"), "post": verification.get("test_counts"), "post_passed": verification.get("passed")},
         "scope_checks": [(t["details"] or "")[:300] for t in trans if (t["details"] or "").startswith("Scope violation")],
         "stages_upcoming": upcoming,
@@ -577,6 +591,10 @@ def approve_run(run_id: str, request_id: str = "", note: str = "") -> dict:
     cm.add_message(sid, "SYSTEM", f"HUMAN_APPROVED({st.get('stage')}): resuming run {run_id} ({st.get('reason')})", run_id=run_id)
 
     def go():
+        mission_store = MissionStore()
+        role_mission = mission_store.by_run(run_id)
+        if role_mission and role_mission.get("role_policy"):
+            _mission_runner(sid).route_roles(orch, role_mission)
         try:
             summary = orch.approve_and_resume(run_id, approver="HUMAN", note=note, request_id=rid)
             final = summary.get("final_state") or (orch.sm.get_run(run_id) or {}).get("current_state", "UNKNOWN")
@@ -588,6 +606,10 @@ def approve_run(run_id: str, request_id: str = "", note: str = "") -> dict:
                     _ACTIVE_PROJECTS[key] = mission["mission_id"]
                 cm.add_message(sid, "SYSTEM", f"승인 반영 - 미션 {mission['mission_id']} 이어서 진행", run_id=run_id)
                 _run_mission_thread(sid, mission["mission_id"], key, reopen=True)
+        except RolePaused as exc:
+            role_mission.update(status="BLOCKED", blocked_reason=str(exc))
+            mission_store.save(role_mission)
+            cm.add_message(sid, "SYSTEM", f"미션 일시 중지 · {exc}", run_id=run_id)
         except Exception as e:
             cm.add_message(sid, "SYSTEM", f"Run failed: {str(e)}", run_id=run_id)
         finally:
@@ -702,19 +724,22 @@ def _run_mission_thread(sid: str, mission_id: str, key: str, reopen: bool = Fals
 
 
 def _start_mission(sid: str, orch: Orchestrator, project_path: str, goal: str, order, notes, profile: Optional[str] = None,
-                   source: str = "chat", request_id: Optional[str] = None, auto_apply: Optional[str] = None) -> Optional[str]:
+                   source: str = "chat", request_id: Optional[str] = None, auto_apply: Optional[str] = None,
+                   role_policy=None, chat_history=None) -> Optional[str]:
     key = _project_key(project_path)
     with _RUN_LOCK:
         if key in _ACTIVE_PROJECTS or _project_busy(orch.sm, project_path):
             ChatManager().add_message(sid, "SYSTEM", BUSY_MESSAGE)
             return None
         mission = _mission_runner(sid).create(project_path, goal, order, config=orch.config, notes=notes, profile=profile,
-                                              source=source, request_id=request_id, auto_apply=auto_apply)
+                                              source=source, request_id=request_id, auto_apply=auto_apply,
+                                              role_policy=role_policy, chat_history=chat_history)
         _ACTIVE_PROJECTS[key] = mission["mission_id"]
     ChatManager().add_message(
         sid, "SYSTEM",
-        f"미션 시작 {mission['mission_id']}: HEAD가 목표 달성까지 단계별로 계획·판단합니다 (최대 {mission['max_steps']}단계). "
-        "결제·실계좌 주문·자격증명·외부 비가역 작업만 사용자에게 확인합니다.")
+        f"미션 시작 {mission['mission_id']}: HEAD가 목표 달성까지 단계별로 계획·판단합니다 (최대 {mission['max_steps']}단계). " +
+        ("목록 밖 대체 AI를 사용할 때는 사용자에게 확인합니다." if role_policy else
+         "결제·실계좌 주문·자격증명·외부 비가역 작업만 사용자에게 확인합니다."))
     _run_mission_thread(sid, mission["mission_id"], key)
     return mission["mission_id"]
 
@@ -740,8 +765,13 @@ def build_activity_payload(limit_missions: int = 5) -> dict:
             pass
         _USAGE_BACKFILLED["done"] = True
     sm = StateMachine()
-    views = [mission_view(m, sm) for m in missions[:limit_missions]]
-    focus = next((v for v in views if v["live"]), views[0] if views else None)
+    def waiting_for_role(mission):
+        return mission["status"] == "BLOCKED" and bool((mission.get("role_state") or {}).get("pending"))
+
+    recent = sorted(missions, key=waiting_for_role, reverse=True)
+    views = [mission_view(m, sm) for m in recent[:limit_missions]]
+    focus = next((v for v in views if v["live"]),
+                 next((v for v in views if v["role_pending"]), views[0] if views else None))
     running = usage.running_now()
     for r in running:
         r["stage_ko"] = STAGE_KO.get(r.get("stage"), r.get("stage") or "")
@@ -786,6 +816,7 @@ def mission_view(m: dict, sm: Optional[StateMachine] = None) -> dict:
     """One mission as the console, the bridge and Solomon see it (status, steps, deliverable, apply state)."""
     from core.mission import _pid_alive, deliverable_run_id
     sm = sm or StateMachine()
+    roles = m.get("role_state") or {}
 
     def step_view(step):
         res = step.get("result") or {}
@@ -794,6 +825,7 @@ def mission_view(m: dict, sm: Optional[StateMachine] = None) -> dict:
         return {"index": step["index"], "goal": (step.get("order") or {}).get("goal", "")[:220],
                 "run_id": step.get("run_id"), "state": state, "state_ko": STAGE_KO.get(state, state),
                 "tests": res.get("tests"), "review": res.get("review_verdict"), "repairs": res.get("repair_rounds"),
+                "review_roles": res.get("review_roles") or (roles.get("reviews") or {}).get(step.get("run_id")),
                 "builds_on_failed_attempt": bool(step.get("builds_on_failed_attempt")),
                 "note": (res.get("stop_detail") or "")[:220] if state not in ("PASS", None) else ""}
     applied = m.get("applied") or None
@@ -804,6 +836,8 @@ def mission_view(m: dict, sm: Optional[StateMachine] = None) -> dict:
             "request_id": m.get("request_id"),
             "passed_steps": sum(1 for s in m.get("steps", []) if (s.get("result") or {}).get("final_state") == "PASS"),
             "steps": [step_view(s) for s in m.get("steps", [])],
+            "role_assignment": roles.get("assigned"), "role_events": roles.get("events", []),
+            "role_pending": roles.get("pending") if m.get("status") == "BLOCKED" else None,
             "summary": (m.get("summary") or "")[:1200], "blocked_reason": (m.get("blocked_reason") or "")[:500],
             "deliverable": m.get("base_worktree"), "deliverable_run_id": deliverable_run_id(m),
             "applied": applied, "apply_state": (applied or {}).get("status") or ("pending" if m.get("base_worktree") and m.get("status") != "RUNNING" else None),
@@ -838,6 +872,13 @@ def start_goal_mission(project_path: str, goal: str, profile: Optional[str] = No
         return {"status": "rejected", "error": str(e)[:300]}
     label = {"solomon": "솔로몬 CEO 지시", "cli": "CLI 지시", "api": "외부 지시"}.get(source, source)
     cm.add_message(sid, "USER", f"[{label} · {profile}] {goal}")
+    policy = project_policy(project_path)
+    if policy:
+        mission_id = _start_mission(sid, orch, project_path, goal, None, [], profile=profile, source=source,
+                                    request_id=request_id, auto_apply=auto_apply, role_policy=policy)
+        if not mission_id:
+            return {"status": "busy", "error": BUSY_MESSAGE}
+        return {"status": "started", "mission_id": mission_id, "project_path": project_path, "profile": profile}
     try:
         previous = latest_deliverable(project_path) if autopilot.enabled(orch.config) else None
         project_context = orch._read_project_context(previous or project_path)
@@ -900,6 +941,26 @@ def stop_missions(reason: str = "", mission_id: Optional[str] = None, by: str = 
     return {"status": "stopped" if stopped else "idle", "missions": stopped, "killed": killed}
 
 
+def decide_mission_role(mission_id: str, action: str, request_id: str) -> dict:
+    store = MissionStore()
+    with _RUN_LOCK:
+        mission = store.load(mission_id)
+        if not mission or mission["status"] != "BLOCKED":
+            return {"status": "error", "error": "대체 AI를 기다리는 미션이 아닙니다."}
+        key = _project_key(mission["project_path"])
+        if key in _ACTIVE_PROJECTS:
+            return {"status": "busy", "error": BUSY_MESSAGE}
+        try:
+            MissionRunner(_new_orchestrator, store).resolve_role(mission_id, action, request_id)
+        except ValueError as exc:
+            return {"status": "error", "error": str(exc)}
+        except LockBusy:
+            return {"status": "busy", "error": BUSY_MESSAGE}
+        _ACTIVE_PROJECTS[key] = mission_id
+    _run_mission_thread(active_session_id(), mission_id, key)
+    return {"status": "resumed", "mission_id": mission_id}
+
+
 def decide_mission(mission_id: str, action: str, reason: str = "", max_steps: Optional[int] = None,
                    on_conflict: str = "block", by: str = "HUMAN") -> dict:
     """A decision about a finished mission: apply its deliverable, discard it, extend its budget and continue,
@@ -935,6 +996,8 @@ def decide_mission(mission_id: str, action: str, reason: str = "", max_steps: Op
         invalidate_status_cache()
         return result
     if action in ("extend", "replan"):
+        if (m.get("role_state") or {}).get("pending") or not m.get("steps"):
+            return {"status": "error", "error": "미션 화면에서 대체 AI 요청을 먼저 처리하세요."}
         if m.get("status") == "RUNNING":
             return {"status": "busy", "error": "mission is still running"}
         key = _project_key(m["project_path"])
@@ -1026,6 +1089,16 @@ def handle_chat_message(msg: str):
         orch = Orchestrator(config=load_config())
     except Exception as e:
         cm.add_message(sid, "SYSTEM", f"Orchestrator init failed: {str(e)}")
+        return
+
+    policy = None
+    if project_path and autopilot.enabled(orch.config) and validate_project_path(project_path)[0]:
+        policy = project_policy(project_path)
+    if policy:
+        tag_profile, goal = autopilot.split_profile_tag(msg)
+        history = cm.get_messages(sid)[-20:]
+        _start_mission(sid, orch, project_path, goal, None, [], profile=tag_profile,
+                       role_policy=policy, chat_history=history)
         return
 
     # Only the provider that this chat will actually call (the HEAD) may be a recovery-trial candidate.
@@ -1253,10 +1326,11 @@ def build_status_payload() -> dict:
             pass
     if recovered:
         last_details = ('수동 복구 기록 있음 · 전체 파이프라인 재검증 미완료. ' + str(recovered.get('summary') or ''))[:300]
-    preview = _effective_mode_preview()
     cm = ChatManager()
     sid = active_session_id()
     session = cm.get_session(sid) or {}
+    project = (session.get("project_path") or "").strip()
+    preview = _effective_mode_preview(project_policy(project) if project else None)
     recovery = _recovery_summary(preview, providers)
     prov_out = {}
     for name in ('OPENAI', 'ANTHROPIC', 'GOOGLE'):
@@ -1273,7 +1347,8 @@ def build_status_payload() -> dict:
     payload = {
         "server_time": now.isoformat(),
         "system_mode": preview["mode"].value,
-        "system_mode_hint": _mode_hint(preview["mode"].value, preview.get("statuses", {}), preview.get("trial_candidates", [])),
+        "system_mode_hint": preview.get("project_hint") or _mode_hint(
+            preview["mode"].value, preview.get("statuses", {}), preview.get("trial_candidates", [])),
         "recovery_trial": _recovery_trial_line(preview, providers),
         "recovery_short": recovery["short"],
         "recovery_short_ko": recovery.get("short_ko") or recovery["short"],
@@ -1291,11 +1366,12 @@ def build_status_payload() -> dict:
             "stale": bool(stale_runs),
         },
         "stale_runs": [{"run_id": r['run_id'], "state": r['current_state'], "updated_at": r['updated_at']} for r in stale_runs],
-        "project_path": (session.get("project_path") or "").strip(),
-        "project_name": Path((session.get("project_path") or "").strip()).name if (session.get("project_path") or "").strip() else "",
+        "project_path": project,
+        "project_name": Path(project).name if project else "",
         "head_busy": chat_in_flight(),
         "activity": _node_activity(state, prov_out),
-        "system_mode_sentence": I18N.mode_sentence(preview["mode"].value, preview.get("statuses", {})),
+        "system_mode_sentence": preview.get("project_hint") or I18N.mode_sentence(
+            preview["mode"].value, preview.get("statuses", {})),
         "stage_sentence": I18N.stage_sentence(state, {d: prov_out[d]["role"] for d in prov_out}),
         "next_step": I18N.NEXT_STEP.get(state, ""),
         "approval": approval_info(current_run['run_id'], raw_state, last_details) if current_run else {"required": False},

@@ -22,6 +22,7 @@
   <nav class="top-actions" aria-label="화면 전환">
     <button type="button" id="tab-stage" class="on" aria-pressed="true">스테이지</button>
     <button type="button" id="tab-workshop" aria-pressed="false">작업실<em id="pending-badge" hidden></em></button>
+    <button type="button" id="btn-project-roles" disabled>프로젝트 역할</button>
     <button type="button" id="btn-replay" title="지난 미션을 실제 기록으로 다시 보기 (R)">다시보기</button>
     <button type="button" id="btn-broadcast" title="방송 모드 (B)">방송 모드</button>
     <button type="button" id="btn-halt" title="실행 중인 미션을 멈춥니다 · 대시보드는 켜진 채로">작업 정지</button>
@@ -41,6 +42,7 @@
       <p id="mission-goal">아직 미션 기록이 없습니다.</p>
       <div id="mission-steps" class="steps" aria-label="미션 단계"></div>
       <small id="mission-meta"></small>
+      <div id="mission-roles"></div>
     </section>
 
     <section class="feed">
@@ -98,4 +100,17 @@
 <div id="attention" hidden><span id="attention-text"></span><button type="button" id="attention-go">작업실에서 확인</button></div>
 <div id="workshop" hidden><iframe id="workspace" title="AI DEV 작업실"></iframe></div>
 <div id="shell-error" role="alert" hidden></div>
+<dialog id="project-roles-dialog" aria-labelledby="project-roles-title">
+  <form method="dialog" id="project-roles-form">
+    <h2 id="project-roles-title">프로젝트 역할</h2>
+    <p id="project-roles-path"></p>
+    <div id="project-role-fields"></div>
+    <p id="project-roles-error" role="alert"></p>
+    <div class="delivery-actions">
+      <button type="submit" value="save">저장</button>
+      <button type="submit" value="reset">공통 설정 사용</button>
+      <button type="submit" value="cancel">닫기</button>
+    </div>
+  </form>
+</dialog>
 </body></html>
