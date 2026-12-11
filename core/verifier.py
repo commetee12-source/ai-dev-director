@@ -2,6 +2,7 @@ import os
 import sys
 import shlex
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Dict, Any, Optional, Union, List
 from core.git_manager import GitManager
@@ -48,13 +49,19 @@ class Verifier:
                 if resolved:
                     argv[0] = resolved
 
-            res: ProcessResult = ProcessTreeRunner.run(
-                argv=argv,
-                cwd=cwd_str,
-                env=env,
-                timeout=timeout,
-                no_output_timeout=None
-            )
+            # Run the files as they are NOW: a fresh bytecode cache per command, never the tree's own __pycache__.
+            # Python trusts a cached .pyc whose recorded mtime (whole seconds) and size still match, so a Builder fix
+            # written in the same second as the baseline run, at the same size (x * 3 -> x * 2), was verified as the
+            # old code. This also keeps verification from writing __pycache__ into the tree.
+            with tempfile.TemporaryDirectory(prefix="director-pycache-", ignore_cleanup_errors=True) as pycache:
+                env["PYTHONPYCACHEPREFIX"] = pycache
+                res: ProcessResult = ProcessTreeRunner.run(
+                    argv=argv,
+                    cwd=cwd_str,
+                    env=env,
+                    timeout=timeout,
+                    no_output_timeout=None
+                )
 
             if res.timed_out:
                 return {

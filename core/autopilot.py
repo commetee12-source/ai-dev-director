@@ -81,6 +81,23 @@ def is_serious_text(text: str) -> bool:
     return (text or "").strip().upper().startswith("USER_DECISION") or bool(serious_terms_in(text))
 
 
+# ------------------------------------------------------------------ review findings that report lost behaviour
+
+_LOSS_EXISTING = re.compile(r"\b(?:existing|previous(?:ly)?|original|pre-existing)\b|기존|원래", re.I)
+_LOSS_PERMISSION = re.compile(r"without\s+(?:explicit\s+)?(?:allowed_deletions\s+)?permission|allowed_deletions|허가\s*없이|권한\s*없이", re.I)
+_REMOVAL_SUGGESTED = re.compile(r"\b(?:should|could|can|may|might|must|would|will|to)\s+(?:\w+\s+)?be\s+(?:removed|deleted|dropped)\b", re.I)
+_REMOVAL_DONE = re.compile(r"\b(?:removed|deleted|dropped)\b"
+                           r"|(?:삭제|제거)(?:되었|됐|됨|되어(?!야)|된|했|하였|한(?!다))|사라졌|없어졌", re.I)
+
+
+def reports_behavior_loss(finding: str) -> bool:
+    """A review finding that reports EXISTING code, tests or behaviour as removed (or removed without permission).
+    A note that only says something 'removes' / 'should be removed', or describes intended behaviour, is not one:
+    reviewers file real unauthorised deletions as P0/P1, and the Scope Guard checks deletions on its own."""
+    text = _REMOVAL_SUGGESTED.sub(" ", finding or "")
+    return bool(_REMOVAL_DONE.search(text)) and bool(_LOSS_EXISTING.search(text) or _LOSS_PERMISSION.search(text))
+
+
 USER_STOP_MARKERS = (
     "USER_DECISION", "Live money code", "Control plane modified", "Path escapes worktree", "Protected path modified",
     "File modified outside allowed_paths", "PROVIDER_FAILURE", "No usable provider",

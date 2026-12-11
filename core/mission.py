@@ -182,23 +182,25 @@ class MissionRunner:
         mission["owner_pid"] = os.getpid()
         self.store.save(mission)
         from core import usage
+        from core.process_runner import process_owner
         usage.set_context(mission_id=mission_id)
         try:
-            while mission["status"] == "RUNNING":
-                try:
-                    mission = self._advance(mission)
-                except RolePaused as exc:
+            with process_owner(mission_id):        # stopping this mission kills only the CLIs it launched
+                while mission["status"] == "RUNNING":
+                    try:
+                        mission = self._advance(mission)
+                    except RolePaused as exc:
+                        fresh = self.store.load(mission_id)
+                        if fresh and fresh["status"] == "STOPPED":
+                            mission = fresh
+                            break
+                        mission.update(status="BLOCKED", blocked_reason=str(exc))
+                        self.store.save(mission)
+                        self.notify(f"미션 일시 중지 · {exc}")
                     fresh = self.store.load(mission_id)
-                    if fresh and fresh["status"] == "STOPPED":
+                    if fresh and fresh.get("status") == "STOPPED":      # the operator pressed 작업 정지 during this step
                         mission = fresh
                         break
-                    mission.update(status="BLOCKED", blocked_reason=str(exc))
-                    self.store.save(mission)
-                    self.notify(f"미션 일시 중지 · {exc}")
-                fresh = self.store.load(mission_id)
-                if fresh and fresh.get("status") == "STOPPED":      # the operator pressed 작업 정지 during this step
-                    mission = fresh
-                    break
         finally:
             latest = self.store.load(mission_id) or mission
             latest["owner_pid"] = None

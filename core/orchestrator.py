@@ -1149,7 +1149,7 @@ class Orchestrator:
         independent (not both Claude / same agent family)."""
         reviewer_has_p0 = len(review_result.p0) > 0
         reviewer_has_p1 = len(review_result.p1) > 0
-        has_deletion_warning = any("remove" in s.lower() or "delet" in s.lower() for s in (review_result.p1 + review_result.p2))
+        has_deletion_warning = any(autopilot.reports_behavior_loss(s) for s in (review_result.p1 + review_result.p2))
         final_state = decision.decision
         if final_state != State.PASS:
             return final_state

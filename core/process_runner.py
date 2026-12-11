@@ -3,19 +3,34 @@ import sys
 import time
 import logging
 import threading
+import contextvars
 import subprocess
+from contextlib import contextmanager
 from typing import List, Optional, Dict, Tuple, Callable
 import psutil
 
 logger = logging.getLogger("director.process_runner")
 
 _ACTIVE: Dict[int, str] = {}          # pid -> executable, for every CLI the runner currently has alive
+_OWNERS: Dict[int, Optional[str]] = {}  # pid -> owner (mission id) of every CLI in _ACTIVE, None when unowned
 _ACTIVE_LOCK = threading.Lock()
+_OWNER: contextvars.ContextVar = contextvars.ContextVar("director_process_owner", default=None)
 
 
 def active_processes() -> Dict[int, str]:
     with _ACTIVE_LOCK:
         return dict(_ACTIVE)
+
+
+@contextmanager
+def process_owner(owner: Optional[str]):
+    """Every CLI launched in this context (this thread) belongs to `owner`, so stopping that mission kills only its
+    own processes. A thread starts unowned; a new thread does not inherit its parent's owner."""
+    token = _OWNER.set(owner)
+    try:
+        yield
+    finally:
+        _OWNER.reset(token)
 
 class ProcessKillFailedError(Exception):
     """Raised when taskkill fails to terminate the process tree and process.poll() remains None."""
@@ -63,10 +78,13 @@ class ProcessTreeRunner:
     blocked_real_cli_calls: List[List[str]] = []   # real-CLI launches refused under DIRECTOR_TESTING=1
 
     @classmethod
-    def kill_active(cls) -> List[int]:
-        """작업 정지: kill every CLI process the runner has alive (builder/reviewer/head). Returns the pids killed."""
+    def kill_active(cls, owner: Optional[str] = None) -> List[int]:
+        """작업 정지: kill the CLI processes the runner has alive (builder/reviewer/head) - every one, or with `owner`
+        only those launched under process_owner(owner). Returns the pids killed."""
+        with _ACTIVE_LOCK:
+            targets = [pid for pid in _ACTIVE if owner is None or _OWNERS.get(pid) == owner]
         killed = []
-        for pid in list(active_processes()):
+        for pid in targets:
             try:
                 if cls.kill_process_tree(pid):
                     killed.append(pid)
@@ -74,6 +92,7 @@ class ProcessTreeRunner:
                 logger.warning(f"kill_active: pid {pid}: {exc}")
             with _ACTIVE_LOCK:
                 _ACTIVE.pop(pid, None)
+                _OWNERS.pop(pid, None)
         return killed
 
     @staticmethod
@@ -210,6 +229,7 @@ class ProcessTreeRunner:
         pid = process.pid
         with _ACTIVE_LOCK:
             _ACTIVE[pid] = str(argv[0])
+            _OWNERS[pid] = _OWNER.get()
 
         if stdin_data is not None:
             try:
@@ -274,6 +294,7 @@ class ProcessTreeRunner:
         duration_sec = round(time.time() - start_time, 3)
         with _ACTIVE_LOCK:
             _ACTIVE.pop(pid, None)
+            _OWNERS.pop(pid, None)
 
         if timed_out:
             # Terminate entire process tree using taskkill /PID <pid> /T /F

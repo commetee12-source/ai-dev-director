@@ -916,13 +916,24 @@ def start_goal_mission(project_path: str, goal: str, profile: Optional[str] = No
 
 
 STOP_INTENT = re.compile(r"(중단|중지|정지|멈춰|멈추|그만|스톱|\bstop\b|\bhalt\b|\babort\b)", re.IGNORECASE)
+# A stop word in a message that is about something else: a negated stop, resuming a stopped task, a stop that already
+# happened, 'that much', or a stop feature to build or fix ('정지 버튼 만들어줘', 'add a stop button').
+NOT_STOP_INTENT = re.compile(
+    r"하지\s*마|말고|않|말아|\b(?:don'?t|do not|never)\s+(?:\w+\s+)?(?:stop|halt|abort)\b"
+    r"|다시|재개|이어|계속|재시작|\b(?:resume|continue|restart)\b"
+    r"|(?:중단|중지|정지)(?:된|됐|되었|되어|돼|됨)"
+    r"|그만큼|그만한"
+    r"|버튼|기능|화면|로직|코드|함수|조건|\b(?:button|feature|logic|code|function|condition)s?\b"
+    r"|만들|추가|구현|넣어|개발|\b(?:add|create|implement|build|make)\b",
+    re.IGNORECASE)
 
 
 def is_stop_request(msg: str) -> bool:
     """A short chat message whose point is 'stop' (e.g. '즉시 작업 중단', '멈춰', 'stop everything').
-    Long messages that merely mention stopping are HEAD's business, not an operator command."""
+    Long messages that merely mention stopping, and short ones about something else that use a stop word
+    ('중단된 작업 다시 시작해줘', '정지 버튼 만들어줘'), are HEAD's business, not an operator command."""
     text = (msg or "").strip()
-    return 0 < len(text) <= 80 and bool(STOP_INTENT.search(text)) and not re.search(r"(하지\s*마|말고|않|않고|말아)", text)
+    return 0 < len(text) <= 80 and bool(STOP_INTENT.search(text)) and not NOT_STOP_INTENT.search(text)
 
 
 def stop_missions(reason: str = "", mission_id: Optional[str] = None, by: str = "사용자") -> dict:
@@ -933,7 +944,8 @@ def stop_missions(reason: str = "", mission_id: Optional[str] = None, by: str = 
     store = MissionStore()
     targets = [m for m in store.all() if m.get("status") == "RUNNING" and (not mission_id or m["mission_id"] == mission_id)]
     stopped = [stop_request(m["mission_id"], reason, by, store)["mission_id"] for m in targets]
-    killed = ProcessTreeRunner.kill_active() if stopped else []
+    # one mission: only the CLIs that mission launched (other projects' missions keep running); no id: everything
+    killed = ProcessTreeRunner.kill_active(owner=mission_id) if stopped else []
     sid = active_session_id()
     if stopped:
         ChatManager().add_message(sid, "SYSTEM", f"[{by}] 작업 정지: 미션 {', '.join(stopped)} 정지 · 실행 중이던 AI 프로세스 {len(killed)}개 종료 · 기록과 작업본은 남습니다" + (f" · 사유: {reason[:200]}" if reason else ""))
