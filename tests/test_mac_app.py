@@ -1,16 +1,25 @@
 """macOS launcher app: AI DEV DIRECTOR.app starts the Director from its repo with one click (Dock, Launchpad, Spotlight).
 
 The launcher is run for real here, against a fake repo (path with a space and an apostrophe) whose python and the
-osascript alert are stubs: no server starts and no alert window appears."""
+osascript alert are stubs: no server starts and no alert window appears.
+
+macOS ends everything an app started when that app exits, even in a new session (2026-12-11: the server the app had
+just started answered one page and was gone a second later). So the app has macOS start the server as a separate,
+hidden server app whose own process is the server, and that app outlives the launcher."""
 import os
 import plistlib
+import shutil
 import stat
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
-from scripts import make_mac_app
+from scripts import mac_companion, make_mac_app
+
+ROOT = Path(__file__).resolve().parents[1]
+SERVER_APP = Path("Contents") / "Helpers" / "AI DEV DIRECTOR Server.app"
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="macOS app bundle")
 
@@ -58,8 +67,61 @@ def test_built_app_starts_the_director_from_its_repo(env):
     out = _launch(app, env["run_env"])
 
     assert out.returncode == 0, out.stderr
-    assert _read(env["calls"]).splitlines() == [f"{env['repo']}|scripts/mac_companion.py start"]
+    assert _read(env["calls"]).splitlines() == [
+        f"{env['repo']}|scripts/mac_companion.py start --server-app {app / SERVER_APP}"]
     assert _read(env["alerts"]) == ""
+
+
+def test_server_app_is_hidden_and_runs_the_director_in_the_foreground(env):
+    app = make_mac_app.build_app(env["repo"], env["apps"], icon=False)
+    server = app / SERVER_APP
+
+    info = plistlib.loads((server / "Contents" / "Info.plist").read_bytes())
+    assert info["LSBackgroundOnly"] is True                     # no Dock icon, no menu bar
+    assert info["CFBundleIdentifier"] == "local.aidev.director.server"
+    out = subprocess.run([str(server / "Contents" / "MacOS" / info["CFBundleExecutable"])], env=env["run_env"],
+                         capture_output=True, text=True, timeout=30)
+
+    assert out.returncode == 0, out.stderr
+    assert _read(env["calls"]).splitlines() == [f"{env['repo']}|scripts/mac_companion.py serve"]
+
+
+def test_start_from_the_app_has_macos_launch_the_server_app(monkeypatch):
+    calls, answers = [], iter([None, None, {"solomon_url": "u", "csrf": "t"}])
+    monkeypatch.setattr(mac_companion, "state", lambda: next(answers))
+    monkeypatch.setattr(mac_companion.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    monkeypatch.setattr(mac_companion.subprocess, "Popen",
+                        lambda *a, **kw: pytest.fail("a child of the app ends when the app does"))
+    monkeypatch.setattr(mac_companion.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(mac_companion.sys, "argv", ["mac_companion.py", "start", "--server-app", "/A.app/S.app"])
+
+    mac_companion.main()
+
+    # -n: a new server app even while an old one is still finishing a system stop.
+    assert calls == [["open", "-n", "-g", "-j", "/A.app/S.app"], ["open", mac_companion.URL]]
+
+
+def test_serve_becomes_the_server_process_with_logs_in_data(tmp_path):
+    """The server app's process must be the server itself: a child would end with it."""
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(ROOT / "scripts" / "mac_companion.py", repo / "scripts")
+    (repo / "companion.json").write_text('{"port": 1}', encoding="utf-8")
+    (repo / "companion_server.py").write_text(
+        "import os, sys\nprint('pid', os.getpid(), os.environ['PATH'])\nprint('to err', file=sys.stderr)\n",
+        encoding="utf-8")
+
+    proc = subprocess.Popen([sys.executable, str(repo / "scripts" / "mac_companion.py"), "serve"], cwd=tmp_path,
+                            env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    stdout, stderr = proc.communicate(timeout=30)
+
+    assert proc.returncode == 0, stderr
+    log = _read(repo / "data" / "companion.log")
+    assert log.startswith(f"pid {proc.pid} ")
+    path = log.split()[2].split(os.pathsep)
+    assert path[:2] == [str(repo / ".venv" / "bin"), str(tmp_path / ".local" / "bin")]
+    assert _read(repo / "data" / "companion.err") == "to err\n"
 
 
 def test_app_alerts_when_its_repo_is_gone(env, tmp_path):

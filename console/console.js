@@ -158,7 +158,7 @@ function setupFolderPicker(){
 function showVeil(title,detail){
  let veil=document.getElementById('shutdown-veil');
  if(!veil){veil=document.createElement('div');veil.id='shutdown-veil';document.body.append(veil);}
- veil.innerHTML='<div><strong></strong><p class="veil-detail"></p><p>다시 켜려면 솔로몬 집무실 상단의 <code>AI DEV 켜기</code> 버튼, 또는 <code>start-companion.ps1</code>을 실행하세요.</p></div>';
+ veil.innerHTML='<div><strong></strong><p class="veil-detail"></p><p>다시 켜려면 솔로몬 집무실 상단의 <code>AI DEV 켜기</code> 버튼을 누르거나, 맥은 <code>AI DEV DIRECTOR</code> 앱, 윈도는 <code>start-companion.ps1</code>을 실행하세요.</p></div>';
  veil.querySelector('strong').textContent=title;veil.querySelector('.veil-detail').textContent=detail||'';
  document.body.classList.add('offline');
 }

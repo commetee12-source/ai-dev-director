@@ -16,6 +16,7 @@ from typing import List, Optional
 
 APP_NAME = "AI DEV DIRECTOR"
 BUNDLE_ID = "local.aidev.director"
+SERVER_NAME = f"{APP_NAME} Server"
 ROOT = Path(__file__).resolve().parents[1]
 
 # Runs with the environment macOS gives an app (not a terminal's): PATH is /usr/bin:/bin:..., and mac_companion.py
@@ -32,11 +33,19 @@ director 폴더에서 make-app.command를 다시 실행하세요."
   exit 1
 fi
 cd "$REPO" || exit 1
-if ! out=$("$REPO/.venv/bin/python" scripts/mac_companion.py start 2>&1); then
+SERVER_APP="${0:A:h:h}/Helpers/@SERVER@.app"
+if ! out=$("$REPO/.venv/bin/python" scripts/mac_companion.py start --server-app "$SERVER_APP" 2>&1); then
   alert "AI DEV DIRECTOR를 켜지 못했습니다.
 ${${(f)out}[-1]}"
   exit 1
 fi
+"""
+
+# macOS ends everything an app started when the app exits, so the launcher's own child would die with it. This hidden
+# app (no Dock icon) is started by macOS on its own and its process becomes the server; it ends with a system stop.
+SERVER = """#!/bin/zsh
+cd @REPO@ || exit 1
+exec .venv/bin/python scripts/mac_companion.py serve
 """
 
 # A rounded dark square with "AI" over "DEV", drawn with AppKit at 1024 px (no extra packages).
@@ -98,8 +107,17 @@ def build_app(repo: Path, dest_dir: Path, icon: bool = True) -> Path:
     macos.mkdir(parents=True)
     resources.mkdir()
     launcher = macos / "launcher"
-    launcher.write_text(LAUNCHER.replace("@REPO@", shlex.quote(str(repo))), encoding="utf-8")
+    launcher.write_text(LAUNCHER.replace("@REPO@", shlex.quote(str(repo))).replace("@SERVER@", SERVER_NAME),
+                        encoding="utf-8")
     launcher.chmod(0o755)
+    server = app / "Contents" / "Helpers" / f"{SERVER_NAME}.app" / "Contents"
+    (server / "MacOS").mkdir(parents=True)
+    (server / "MacOS" / "server").write_text(SERVER.replace("@REPO@", shlex.quote(str(repo))), encoding="utf-8")
+    (server / "MacOS" / "server").chmod(0o755)
+    (server / "Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleName": SERVER_NAME, "CFBundleIdentifier": f"{BUNDLE_ID}.server", "CFBundleExecutable": "server",
+        "CFBundlePackageType": "APPL", "CFBundleShortVersionString": "1.0", "CFBundleVersion": "1",
+        "LSBackgroundOnly": True}))
     info = {"CFBundleName": APP_NAME, "CFBundleDisplayName": APP_NAME, "CFBundleIdentifier": BUNDLE_ID,
             "CFBundleExecutable": "launcher", "CFBundlePackageType": "APPL",
             "CFBundleShortVersionString": "1.0", "CFBundleVersion": "1"}

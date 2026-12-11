@@ -18,6 +18,10 @@ Dock·Launchpad·Spotlight에서 아이콘 한 번으로 Director를 켜고 콘�
 - 저장소에 앱을 만들어 주는 스크립트를 둔다: `scripts/make_mac_app.py` (+ 더블클릭용 `make-app.command`).
   - 실행하면 `AI DEV DIRECTOR.app`을 `/Applications`에 만든다(쓸 수 없으면 `~/Applications`). 다시 실행하면 덮어쓴다.
   - 앱 안의 실행 파일은 짧은 셸 스크립트로, 만들 때의 저장소 경로를 담아 `<저장소>/.venv/bin/python scripts/mac_companion.py start`를 실행한다.
+  - (2026-12-11 수정) macOS는 앱이 끝나면 그 앱이 띄운 프로세스를 새 세션이어도 모두 정리한다. 실제로 앱으로 켠 서버가 1초 만에 꺼졌다.
+    그래서 앱 안에 숨은 보조 앱 `Contents/Helpers/AI DEV DIRECTOR Server.app`(LSBackgroundOnly)을 두고,
+    `mac_companion.py start --server-app <보조 앱>`이 `open -n -g -j`로 macOS에 그 앱을 따로 띄우게 한다.
+    보조 앱의 프로세스는 `mac_companion.py serve`로 서버 자신이 되어(exec) 시스템 중지 때 끝난다.
     저장소를 옮기면 스크립트를 다시 실행하면 된다(그 전에 앱을 열면 "저장소를 찾을 수 없음" 알림).
   - 실패하면 `osascript`로 알림 창을 띄운다.
   - 아이콘은 추가 설치 없이 macOS 기본 도구로 간단한 아이콘을 그려 넣는다.
