@@ -15,6 +15,7 @@ from tests.test_v0233_codex_fixes import _make_link
 from tests.test_v0231_chat_stabilization import make_git_project
 from tests.test_v0234_resume_parity import _stuck_run
 from tests.test_v0236_evidence_isolation import _orch_pass_head
+from core.db_path import get_runs_dir
 
 
 def _order(protected=None, allowed=None):
@@ -111,5 +112,5 @@ def test_final_gate_passes_with_glob_protected_paths(isolate_provider_db):
         assert ev["canonical_containment"] == "PASS" and ev["reasons"] == []
         summary = orch.resume(run_id)
         assert summary["final_state"] == "PASS"
-        saved = json.loads((Path("runs") / run_id / "final_evidence.json").read_text(encoding="utf-8"))
+        saved = json.loads((get_runs_dir() / run_id / "final_evidence.json").read_text(encoding="utf-8"))
         assert saved["canonical_containment"] == "PASS"

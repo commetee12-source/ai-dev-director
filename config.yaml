@@ -40,6 +40,8 @@ verification:
   build_command: null
   test_command: "python -m pytest tests/"
   lint_command: null
+  # macOS: build/test/lint run in a sandbox (no internet but localhost, no writes outside the work folder and temp).
+  sandbox: true
 
 bootstrap:
   enabled: true

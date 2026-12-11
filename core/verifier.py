@@ -9,11 +9,35 @@ from core.git_manager import GitManager
 from core.process_runner import ProcessTreeRunner, ProcessResult
 from core.env_utils import get_sanitized_env
 
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+SANDBOX_NOTE = ("[Director] 이 명령은 macOS 샌드박스 안에서 실행됐습니다: localhost 밖 인터넷 접속과 작업 폴더·임시 "
+                "폴더 밖 쓰기가 막힙니다. 테스트가 패키지 설치나 홈 폴더 쓰기에 기대면 실패합니다. "
+                "끄려면 config.yaml의 verification.sandbox: false.")
+
+
+def sandbox_enabled(config: Optional[dict]) -> bool:
+    """Verification runs sandboxed unless config.yaml sets verification.sandbox: false."""
+    return bool(((config or {}).get("verification") or {}).get("sandbox", True))
+
+
+def _sandbox_profile(writable: List[Path]) -> str:
+    """Tests the AI wrote run with the user's rights: no internet (a conftest once pip-installed from the network)
+    and no writes outside the work folder and temp. Reading stays open (interpreters, the project's .venv)."""
+    def quoted(path):
+        return '"' + str(path).replace("\\", "\\\\").replace('"', '\\"') + '"'
+    roots = " ".join(f"(subpath {quoted(p)})" for p in writable)
+    return ('(version 1)(allow default)'
+            '(deny network-outbound (remote ip))(allow network-outbound (remote ip "localhost:*"))'
+            f'(deny file-write* (require-not (require-any {roots} (literal "/dev/null") (literal "/dev/tty")'
+            ' (literal "/dev/dtracehelper") (regex #"^/dev/fd/") (regex #"^/dev/ttys"))))')
+
+
 class Verifier:
     """Orchestrator-driven verification executing build, test, and git checks."""
 
     @staticmethod
-    def _execute_cmd(cmd_str: Optional[Union[str, List[str]]], cwd: Path, timeout: float = 120.0) -> Dict[str, Any]:
+    def _execute_cmd(cmd_str: Optional[Union[str, List[str]]], cwd: Path, timeout: float = 120.0,
+                     sandbox: bool = False) -> Dict[str, Any]:
         if not cmd_str:
             return {"command": None, "executed": False, "passed": True, "output": "No command specified"}
         
@@ -53,8 +77,13 @@ class Verifier:
             # Python trusts a cached .pyc whose recorded mtime (whole seconds) and size still match, so a Builder fix
             # written in the same second as the baseline run, at the same size (x * 3 -> x * 2), was verified as the
             # old code. This also keeps verification from writing __pycache__ into the tree.
+            sandboxed = sandbox and sys.platform == "darwin" and os.path.exists(SANDBOX_EXEC)
             with tempfile.TemporaryDirectory(prefix="director-pycache-", ignore_cleanup_errors=True) as pycache:
                 env["PYTHONPYCACHEPREFIX"] = pycache
+                if sandboxed:
+                    writable = [Path(cwd_str).resolve(), Path(pycache).resolve(), Path(tempfile.gettempdir()).resolve(),
+                                Path("/private/tmp"), Path("/private/var/folders")]
+                    argv = [SANDBOX_EXEC, "-p", _sandbox_profile(writable)] + argv
                 res: ProcessResult = ProcessTreeRunner.run(
                     argv=argv,
                     cwd=cwd_str,
@@ -70,10 +99,13 @@ class Verifier:
                     "passed": False,
                     "exit_code": -1,
                     "output": f"Command timed out after {timeout} seconds: {res.timeout_reason}"
+                              + (f"\n{SANDBOX_NOTE}" if sandboxed else "")
                 }
 
             combined_output = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
             passed = (res.exit_code == 0)
+            if sandboxed and not passed:
+                combined_output = combined_output.rstrip() + "\n" + SANDBOX_NOTE
             return {
                 "command": cmd_str if isinstance(cmd_str, str) else " ".join(cmd_str),
                 "executed": True,
@@ -98,7 +130,8 @@ class Verifier:
         test_cmd: Optional[str] = None,
         lint_cmd: Optional[str] = None,
         timeout: float = 120.0,
-        git_checks: bool = True
+        git_checks: bool = True,
+        sandbox: bool = False
     ) -> Dict[str, Any]:
         wt = Path(worktree_path).resolve()
 
@@ -110,13 +143,13 @@ class Verifier:
             git_status, git_diff = "", ""
 
         # 2. Run build
-        build_res = cls._execute_cmd(build_cmd, wt, timeout=timeout)
+        build_res = cls._execute_cmd(build_cmd, wt, timeout=timeout, sandbox=sandbox)
 
         # 3. Run test
-        test_res = cls._execute_cmd(test_cmd, wt, timeout=timeout)
+        test_res = cls._execute_cmd(test_cmd, wt, timeout=timeout, sandbox=sandbox)
 
         # 4. Run lint
-        lint_res = cls._execute_cmd(lint_cmd, wt, timeout=timeout)
+        lint_res = cls._execute_cmd(lint_cmd, wt, timeout=timeout, sandbox=sandbox)
 
         # Overall verification pass condition:
         # Build must pass (if executed)

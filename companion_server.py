@@ -1,6 +1,7 @@
 """Upgraded local console on 8081. Frozen 8080 is deliberately untouched."""
 import json
 import logging
+import os
 import re
 import secrets
 import subprocess
@@ -301,14 +302,25 @@ class CompanionHandler(d.DashboardHandler):
         return super().do_POST()
 
 
+def load_bridge_token(path):
+    """The bridge token, created on first run. Only its owner may read it (earlier versions left it -rw-r--r--)."""
+    path = Path(path)
+    if not path.exists():
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as out:
+            out.write(secrets.token_urlsafe(48))
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return path.read_text(encoding='utf-8').strip()
+
+
 def run():
     config = json.loads((ROOT / 'companion.json').read_text(encoding='utf-8'))
     d._ensure_schema()
     server = d.DashboardServer(('127.0.0.1', config.get('port', 8081)), CompanionHandler)
-    token_path = ROOT / 'data' / 'solomon-bridge.token'
-    if not token_path.exists():
-        token_path.write_text(secrets.token_urlsafe(48), encoding='utf-8')
-    server.bridge_token = token_path.read_text(encoding='utf-8').strip()
+    server.bridge_token = load_bridge_token(ROOT / 'data' / 'solomon-bridge.token')
     server.bridge = SolomonBridge(d, config.get('allowed_projects', []))
     if (d.load_config().get('autonomy') or {}).get('resume_on_start'):
         import threading

@@ -128,8 +128,8 @@ class Orchestrator:
         return CodexReviewer(provider="openai", model=model, executable=executable, timeout=timeout, no_progress_timeout=no_progress_timeout, heartbeat_interval=heartbeat_interval)
 
     def _get_run_dir(self, run_id: str) -> Path:
-        base_dir = Path(__file__).resolve().parent.parent
-        run_dir = base_dir / "runs" / run_id
+        from core.db_path import get_runs_dir
+        run_dir = get_runs_dir() / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "logs").mkdir(exist_ok=True)
         return run_dir
@@ -711,7 +711,9 @@ class Orchestrator:
         product's runtime output, not Builder changes, and must not later read as out-of-scope Builder edits."""
         build_cmd, test_cmd, lint_cmd = self._verification_cmds()
         before = self._dirty_state(worktree_path) if self._proxy() else None
-        result = Verifier.verify(worktree_path=worktree_path, build_cmd=build_cmd, test_cmd=test_cmd, lint_cmd=lint_cmd)
+        from core.verifier import sandbox_enabled
+        result = Verifier.verify(worktree_path=worktree_path, build_cmd=build_cmd, test_cmd=test_cmd, lint_cmd=lint_cmd,
+                                 sandbox=sandbox_enabled(self.config))
         if before is not None:
             after = self._dirty_state(worktree_path)
             changed = {p for p, sig in after.items() if before.get(p, "absent") != sig and not SafetyPolicy.is_runtime_artifact(p)}
@@ -1313,6 +1315,20 @@ class Orchestrator:
             logger.info("[HEAD proxy] HEAD escalation is not a delegated exception; converted to a repair instruction")
             decision.decision = "FAIL"
             decision.next_steps = list(decision.next_steps or []) or [decision.rationale]
+        if verification is not None and not verification.get('passed') and worktree_path:
+            # A package the project declares but the test Python lacks: no repair round can install it.
+            from core.test_environment import missing_declared_packages
+            output = '\n'.join(str((verification.get(k) or {}).get('output') or '') for k in ('build', 'test'))
+            missing = missing_declared_packages(output, worktree_path)
+            if missing:
+                install = ('.venv/bin/pip install -r requirements.txt' if (Path(worktree_path) / 'requirements.txt').exists()
+                           else '.venv/bin/pip install ' + ' '.join(missing))
+                msg = (f"TEST_ENVIRONMENT_MISSING_PACKAGES: 테스트를 실행하는 파이썬에 {', '.join(missing)} 패키지가 "
+                       "없습니다. 프로젝트가 의존성으로 적어 둔 패키지라 BUILDER가 코드로 고칠 수 없어 자동 수정을 "
+                       "하지 않았습니다. 프로젝트 폴더에 .venv를 만들고 설치한 뒤 다시 실행하세요: "
+                       f"python3 -m venv .venv && {install}")
+                return self._stop(run_id, State.HUMAN_REQUIRED, msg, logger, provenance_records,
+                                  "TEST_ENVIRONMENT_MISSING_PACKAGES")
         # HEAD proxy: with HEAD's PASS, green verification and only P2 (minor) findings left, no correction round is
         # spent - the final gate passes it and records the P2 items as follow-ups.
         minor_only = (self._proxy() and decision.decision == 'PASS' and verification is not None

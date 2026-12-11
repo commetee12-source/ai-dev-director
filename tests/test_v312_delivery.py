@@ -16,8 +16,8 @@ from core.git_manager import GitManager
 from core.result_manager import ResultManager
 from core.state_machine import StateMachine, State
 from tests.test_v301_companion_http import http_server, request  # noqa: F401
+from core.db_path import get_runs_dir
 
-RUNS = Path(__file__).resolve().parents[1] / "runs"
 
 
 def git(cwd, *a):
@@ -42,7 +42,7 @@ def fake_run(proj, run_id, base_ref, base_worktree=None, evidence_ok=True, state
     sm.update_run_worktree(run_id, wt, branch)
     for nxt in (State.PLANNING, State.ORDER_READY, State.BUILDING, State.VERIFYING, State.REVIEWING, State.DECIDING, state):
         sm.transition_to(run_id, nxt, details="t")
-    d = RUNS / run_id
+    d = get_runs_dir() / run_id
     d.mkdir(parents=True, exist_ok=True)
     (d / "source_snapshot.json").write_text(json.dumps({"base_ref": base_ref, "source_head_unchanged": True, "base_worktree": base_worktree}), encoding="utf-8")
     if evidence_ok:
@@ -57,7 +57,7 @@ def cleanup_runs():
     made = []
     yield made
     for rid in made:
-        shutil.rmtree(RUNS / rid, ignore_errors=True)
+        shutil.rmtree(get_runs_dir() / rid, ignore_errors=True)
 
 
 def test_tree_manifest_classifies_new_changed_unchanged_and_conflicting_files(tmp_path, cleanup_runs):

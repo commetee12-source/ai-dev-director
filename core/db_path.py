@@ -5,7 +5,8 @@ Every component (StateMachine, ChatManager, ProviderManager, dashboard) must obt
 SQLite path through get_db_path(). The path is absolute and anchored at the project source
 root, so running the dashboard or CLI from a different cwd can never create a split-brain DB.
 
-Test isolation: when DIRECTOR_TESTING=1 and TEST_DB_PATH is set, that path is returned instead.
+Test isolation: when DIRECTOR_TESTING=1 and TEST_DB_PATH is set, that path is returned instead (TEST_RUNS_DIR likewise
+for the run records).
 """
 import os
 from pathlib import Path
@@ -18,6 +19,13 @@ def get_db_path() -> Path:
     if os.environ.get("DIRECTOR_TESTING") == "1" and os.environ.get("TEST_DB_PATH"):
         return Path(os.environ["TEST_DB_PATH"]).resolve()
     return DEFAULT_DB_PATH
+
+
+def get_runs_dir() -> Path:
+    """Where run records live (runs/<run_id>). Tests get a private folder: the suite used to fill the real runs/."""
+    if os.environ.get("DIRECTOR_TESTING") == "1" and os.environ.get("TEST_RUNS_DIR"):
+        return Path(os.environ["TEST_RUNS_DIR"]).resolve()
+    return SOURCE_ROOT / "runs"
 
 
 def get_lock_dir() -> Path:

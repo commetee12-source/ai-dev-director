@@ -58,7 +58,8 @@ class ResultManager:
     # ------------------------------------------------------------------ artifacts
     @staticmethod
     def run_dir(run_id: str) -> Path:
-        return Path(__file__).resolve().parent.parent / "runs" / run_id
+        from core.db_path import get_runs_dir
+        return get_runs_dir() / run_id
 
     def _load(self, run_id: str, name: str):
         p = self.run_dir(run_id) / name
@@ -511,7 +512,9 @@ class ResultManager:
         # verify in the main project with the same verifier
         v = self.config.get("verification", {}) or {}
         cmd = test_cmd if test_cmd is not None else v.get("test_command")
-        verification = Verifier.verify(worktree_path=str(proj_root), build_cmd=v.get("build_command"), test_cmd=cmd, lint_cmd=v.get("lint_command"), git_checks=False)
+        from core.verifier import sandbox_enabled
+        verification = Verifier.verify(worktree_path=str(proj_root), build_cmd=v.get("build_command"), test_cmd=cmd, lint_cmd=v.get("lint_command"), git_checks=False,
+                                       sandbox=sandbox_enabled(self.config))
         self._save(run_id, "apply_verification.json", verification)
         post = self._load(run_id, "verification.json") or {}
         expected = int((post.get("test_counts") or {}).get("passed", 0) or 0)
