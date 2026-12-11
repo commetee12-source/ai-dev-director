@@ -70,6 +70,13 @@ python -m pytest -q            # 596개 테스트, CLI 없이 스텁으로 돕�
 .\stop-companion.ps1
 ```
 
+콘솔 켜기 (맥):
+
+- 처음 한 번 `make-app.command`를 더블클릭하면 `/Applications`(쓸 수 없으면 `~/Applications`)에 **AI DEV DIRECTOR** 앱이 생깁니다.
+- 이후에는 Launchpad·Spotlight·Dock에서 앱을 누르면 됩니다. 꺼져 있으면 켜고 콘솔(http://127.0.0.1:8081)을 열고, 켜져 있으면 콘솔만 엽니다. 실패하면 알림 창으로 이유를 보여 줍니다.
+- 끄기는 콘솔의 **시스템 중지** 버튼이나 `stop.command`. 앱 없이 `start.command`로 켜도 됩니다.
+- 앱은 만든 때의 저장소 경로를 기억하므로, director 폴더를 옮겼다면 `make-app.command`를 다시 실행하세요.
+
 CLI로 바로 한 번 돌리기:
 
 ```bash
